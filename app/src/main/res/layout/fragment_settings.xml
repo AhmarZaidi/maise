@@ -38,6 +38,30 @@
             android:text="Open TTS Settings"
             style="?attr/materialButtonOutlinedStyle" />
 
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:layout_marginBottom="4dp"
+            android:text="Speed Adjustment Step"
+            android:textColor="@color/on_surface"
+            android:textSize="14sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="8dp"
+            android:text="Select the increment value for the speed +/- buttons."
+            android:textColor="@color/hint_text"
+            android:textSize="13sp" />
+
+        <Spinner
+            android:id="@+id/speedStepSpinner"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:popupBackground="@color/surface" />
+
         <View
             android:layout_width="match_parent"
             android:layout_height="1dp"

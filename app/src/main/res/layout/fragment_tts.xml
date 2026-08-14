@@ -7,26 +7,39 @@
     android:background="@color/app_background"
     android:padding="20dp">
 
-    <!-- Top: Voice Model Selector -->
-    <Spinner
-        android:id="@+id/voiceSpinner"
+    <!-- Top: Horizontally Scrollable Voice Model Chips -->
+    <HorizontalScrollView
+        android:id="@+id/voiceScrollView"
         android:layout_width="0dp"
         android:layout_height="wrap_content"
-        android:popupBackground="@color/surface"
+        android:scrollbars="none"
+        android:overScrollMode="never"
         app:layout_constraintTop_toTopOf="parent"
         app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintEnd_toEndOf="parent" />
+        app:layout_constraintEnd_toEndOf="parent">
 
-    <!-- Middle: Expanded Text Input -->
+        <com.google.android.material.chip.ChipGroup
+            android:id="@+id/voiceChipGroup"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            app:singleSelection="true"
+            app:selectionRequired="true"
+            app:singleLine="true" />
+
+    </HorizontalScrollView>
+
+    <!-- Middle: Expanded Text Input with Clear Button and Top-Aligned Placeholder -->
     <com.google.android.material.textfield.TextInputLayout
         android:id="@+id/inputLayout"
         android:layout_width="0dp"
         android:layout_height="0dp"
-        android:hint="Enter text to speak"
-        android:layout_marginTop="14dp"
-        android:layout_marginBottom="14dp"
+        android:layout_marginTop="12dp"
+        android:layout_marginBottom="12dp"
+        app:hintEnabled="false"
+        app:endIconMode="clear_text"
+        app:endIconTint="@color/hint_text"
         style="@style/RoundedFilledInput"
-        app:layout_constraintTop_toBottomOf="@id/voiceSpinner"
+        app:layout_constraintTop_toBottomOf="@id/voiceScrollView"
         app:layout_constraintBottom_toTopOf="@id/bottomControlsLayout"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintEnd_toEndOf="parent">
@@ -35,10 +48,13 @@
             android:id="@+id/inputText"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
+            android:hint="Enter text to speak"
+            android:textColorHint="@color/hint_text"
             android:inputType="textMultiLine"
             android:scrollbars="vertical"
             android:overScrollMode="always"
-            android:gravity="top"
+            android:gravity="top|start"
+            android:padding="16dp"
             android:textColor="@color/on_surface"
             android:background="@null" />
 
@@ -130,7 +146,7 @@
 
         </LinearLayout>
 
-        <!-- Symmetrical Playback Controls Row: [-5s] [Play/Pause] [+5s] -->
+        <!-- Symmetrical Playback Controls Row: [-5s] [Action Button] [+5s] -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -152,11 +168,11 @@
                 android:id="@+id/btnPlayPause"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:layout_weight="1.5"
+                android:layout_weight="1.6"
                 android:layout_marginStart="6dp"
                 android:layout_marginEnd="6dp"
-                android:text="Play"
-                app:icon="@drawable/ic_play" />
+                android:text="Synthesize"
+                app:icon="@drawable/ic_synthesize" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnForward5"

@@ -2,6 +2,7 @@ package com.danemadsen.maise.tts
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.content.res.ColorStateList
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
@@ -9,14 +10,16 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
-import android.widget.ArrayAdapter
 import android.widget.SeekBar
+import androidx.core.content.ContextCompat
+import androidx.core.widget.doAfterTextChanged
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
 import com.danemadsen.maise.PREFS_SETTINGS
 import com.danemadsen.maise.PREF_SPEED_STEP
 import com.danemadsen.maise.R
 import com.danemadsen.maise.databinding.FragmentTtsBinding
+import com.google.android.material.chip.Chip
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -46,6 +49,7 @@ class TtsFragment : Fragment() {
     private lateinit var prefs: SharedPreferences
     private var tts: KokoroTTS? = null
     private var audioTrack: AudioTrack? = null
+    private var synthesisJob: Job? = null
     private var playbackJob: Job? = null
 
     private var fullPcmBuffer: ShortArray? = null
@@ -54,6 +58,7 @@ class TtsFragment : Fragment() {
     private var isSeekingByUser: Boolean = false
 
     private var currentSpeed: Float = 1.0f
+    private var selectedVoiceId: String = DEFAULT_VOICE_ID
     private var cachedText: String? = null
     private var cachedVoiceId: String? = null
     private var cachedSpeed: Float? = null
@@ -70,13 +75,8 @@ class TtsFragment : Fragment() {
         super.onViewCreated(view, savedInstanceState)
         prefs = requireContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-        val voiceLabels = ALL_VOICES.map { it.toString() }
-        binding.voiceSpinner.adapter =
-            ArrayAdapter(requireContext(), android.R.layout.simple_spinner_dropdown_item, voiceLabels)
-
-        val savedVoiceId = prefs.getString(PREF_VOICE, DEFAULT_VOICE_ID) ?: DEFAULT_VOICE_ID
-        val savedIndex = ALL_VOICES.indexOfFirst { it.id == savedVoiceId }.takeIf { it >= 0 } ?: 0
-        binding.voiceSpinner.setSelection(savedIndex)
+        selectedVoiceId = prefs.getString(PREF_VOICE, DEFAULT_VOICE_ID) ?: DEFAULT_VOICE_ID
+        setupVoiceChips()
 
         currentSpeed = prefs.getFloat(PREF_SPEED, 1.0f)
         updateSpeedDisplay()
@@ -99,6 +99,13 @@ class TtsFragment : Fragment() {
                 }
             }
             false
+        }
+
+        binding.inputText.doAfterTextChanged {
+            val current = it?.toString()?.trim()
+            if (current != cachedText && playbackState != PlaybackState.SYNTHESIZING) {
+                invalidateAudioCache()
+            }
         }
 
         binding.btnSpeedDown.setOnClickListener {
@@ -143,7 +150,58 @@ class TtsFragment : Fragment() {
 
         binding.btnReplay5.setOnClickListener { seekBySeconds(-5) }
         binding.btnForward5.setOnClickListener { seekBySeconds(5) }
-        binding.btnPlayPause.setOnClickListener { onPlayPauseClicked() }
+        binding.btnPlayPause.setOnClickListener { onMainActionButtonClicked() }
+
+        updatePlayButtonUI()
+    }
+
+    private fun setupVoiceChips() {
+        val chipGroup = binding.voiceChipGroup
+        chipGroup.removeAllViews()
+
+        val bgColors = ContextCompat.getColorStateList(requireContext(), R.color.chip_bg_state_list)
+        val textColors = ContextCompat.getColorStateList(requireContext(), R.color.chip_text_state_list)
+
+        var selectedChip: Chip? = null
+
+        for (voice in ALL_VOICES) {
+            val chip = Chip(requireContext()).apply {
+                id = View.generateViewId()
+                text = voice.displayName
+                isCheckable = true
+                isClickable = true
+                chipBackgroundColor = bgColors
+                setTextColor(textColors)
+                shapeAppearanceModel = shapeAppearanceModel.toBuilder()
+                    .setAllCornerSizes(resources.displayMetrics.density * 16)
+                    .build()
+                chipStrokeWidth = 0f
+                isCheckedIconVisible = false
+                tag = voice.id
+            }
+
+            if (voice.id == selectedVoiceId) {
+                chip.isChecked = true
+                selectedChip = chip
+            }
+
+            chip.setOnClickListener {
+                if (selectedVoiceId != voice.id) {
+                    selectedVoiceId = voice.id
+                    prefs.edit().putString(PREF_VOICE, voice.id).apply()
+                    invalidateAudioCache()
+                }
+            }
+
+            chipGroup.addView(chip)
+        }
+
+        // Scroll to the selected chip on initial layout
+        selectedChip?.let { chip ->
+            binding.voiceScrollView.post {
+                binding.voiceScrollView.smoothScrollTo(chip.left - 40, 0)
+            }
+        }
     }
 
     override fun onResume() {
@@ -161,44 +219,68 @@ class TtsFragment : Fragment() {
     }
 
     private fun invalidateAudioCache() {
+        if (playbackState == PlaybackState.PLAYING || playbackState == PlaybackState.PAUSED) {
+            playbackJob?.cancel()
+            audioTrack?.stop()
+        }
         cachedText = null
         cachedVoiceId = null
         cachedSpeed = null
+        fullPcmBuffer = null
+        currentSamplePosition = 0
+        playbackState = PlaybackState.IDLE
+        updatePlayButtonUI()
+        updateProgressDisplay(0, 0)
     }
 
-    private fun onPlayPauseClicked() {
+    private fun onMainActionButtonClicked() {
         when (playbackState) {
+            PlaybackState.IDLE -> {
+                // Not synthesized yet -> Synthesize & Play
+                startSynthesisAndPlayback()
+            }
+            PlaybackState.SYNTHESIZING -> {
+                // Cancel synthesis
+                synthesisJob?.cancel()
+                synthesisJob = null
+                playbackState = PlaybackState.IDLE
+                updatePlayButtonUI()
+                setStatus("Synthesis stopped")
+            }
             PlaybackState.PLAYING -> {
+                // Pause playback
                 playbackState = PlaybackState.PAUSED
                 audioTrack?.pause()
                 updatePlayButtonUI()
                 setStatus("Paused")
             }
             PlaybackState.PAUSED -> {
+                // Resume playback
                 playbackState = PlaybackState.PLAYING
                 audioTrack?.play()
                 updatePlayButtonUI()
                 setStatus("Playing\u2026")
             }
-            PlaybackState.IDLE -> {
-                startAudioPipeline()
-            }
-            PlaybackState.SYNTHESIZING -> {
-                // Ignore click while generating
-            }
         }
     }
 
-    private fun startAudioPipeline() {
+    private fun startSynthesisAndPlayback() {
         val text = binding.inputText.text?.toString()?.trim()
-        if (text.isNullOrEmpty()) { setStatus("Please enter some text."); return }
+        if (text.isNullOrEmpty()) {
+            setStatus("Please enter some text.")
+            return
+        }
 
-        val engine = tts ?: run { setStatus("Engine not ready yet."); return }
-        val voiceInfo = ALL_VOICES[binding.voiceSpinner.selectedItemPosition]
-        prefs.edit().putString(PREF_VOICE, voiceInfo.id).apply()
+        val engine = tts ?: run {
+            setStatus("Engine not ready yet.")
+            return
+        }
 
-        // Check if we already have the synthesized audio cached
-        if (text == cachedText && voiceInfo.id == cachedVoiceId && currentSpeed == cachedSpeed && fullPcmBuffer != null) {
+        val voiceId = selectedVoiceId
+        prefs.edit().putString(PREF_VOICE, voiceId).apply()
+
+        // If audio is already synthesized and cached, simply play it
+        if (text == cachedText && voiceId == cachedVoiceId && currentSpeed == cachedSpeed && fullPcmBuffer != null) {
             val buffer = fullPcmBuffer!!
             if (currentSamplePosition >= buffer.size) {
                 currentSamplePosition = 0
@@ -207,20 +289,32 @@ class TtsFragment : Fragment() {
             return
         }
 
-        // Otherwise synthesize from scratch
+        // Start synthesis with progress updates and Stop capability
         playbackState = PlaybackState.SYNTHESIZING
         updatePlayButtonUI()
-        setStatus("Synthesizing\u2026")
 
-        viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+        synthesisJob = viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
             try {
                 val sentences = splitSentences(text)
+                val totalSentences = sentences.size
                 val pcmChunks = mutableListOf<ShortArray>()
 
-                for (sentence in sentences) {
-                    val pcm = engine.synthesize(sentence, voiceInfo.id, currentSpeed)
-                    pcmChunks.add(pcm)
+                withContext(Dispatchers.Main) {
+                    setStatus("Synthesizing\u2026 (0/$totalSentences)")
                 }
+
+                for ((index, sentence) in sentences.withIndex()) {
+                    if (!isActive) return@launch
+
+                    val pcm = engine.synthesize(sentence, voiceId, currentSpeed)
+                    pcmChunks.add(pcm)
+
+                    withContext(Dispatchers.Main) {
+                        setStatus("Synthesizing\u2026 (${index + 1}/$totalSentences)")
+                    }
+                }
+
+                if (!isActive) return@launch
 
                 val totalSamples = pcmChunks.sumOf { it.size }
                 val mergedBuffer = ShortArray(totalSamples)
@@ -231,7 +325,7 @@ class TtsFragment : Fragment() {
                 }
 
                 cachedText = text
-                cachedVoiceId = voiceInfo.id
+                cachedVoiceId = voiceId
                 cachedSpeed = currentSpeed
                 fullPcmBuffer = mergedBuffer
                 currentSamplePosition = 0
@@ -280,7 +374,7 @@ class TtsFragment : Fragment() {
             if (currentSamplePosition >= buffer.size) {
                 audioTrack?.stop()
                 withContext(Dispatchers.Main) {
-                    playbackState = PlaybackState.IDLE
+                    playbackState = PlaybackState.PAUSED
                     currentSamplePosition = 0
                     updatePlayButtonUI()
                     updateProgressDisplay(0, buffer.size)
@@ -336,20 +430,25 @@ class TtsFragment : Fragment() {
     private fun updatePlayButtonUI() {
         val b = _binding ?: return
         when (playbackState) {
+            PlaybackState.IDLE -> {
+                b.btnPlayPause.text = "Synthesize"
+                b.btnPlayPause.setIconResource(R.drawable.ic_synthesize)
+                b.btnPlayPause.isEnabled = true
+            }
+            PlaybackState.SYNTHESIZING -> {
+                b.btnPlayPause.text = "Stop"
+                b.btnPlayPause.setIconResource(R.drawable.ic_stop)
+                b.btnPlayPause.isEnabled = true
+            }
             PlaybackState.PLAYING -> {
                 b.btnPlayPause.text = "Pause"
                 b.btnPlayPause.setIconResource(R.drawable.ic_pause)
                 b.btnPlayPause.isEnabled = true
             }
-            PlaybackState.PAUSED, PlaybackState.IDLE -> {
+            PlaybackState.PAUSED -> {
                 b.btnPlayPause.text = "Play"
                 b.btnPlayPause.setIconResource(R.drawable.ic_play)
                 b.btnPlayPause.isEnabled = true
-            }
-            PlaybackState.SYNTHESIZING -> {
-                b.btnPlayPause.text = "Synthesizing\u2026"
-                b.btnPlayPause.setIconResource(R.drawable.ic_play)
-                b.btnPlayPause.isEnabled = false
             }
         }
     }
@@ -377,6 +476,7 @@ class TtsFragment : Fragment() {
 
     override fun onDestroyView() {
         super.onDestroyView()
+        synthesisJob?.cancel()
         playbackJob?.cancel()
         audioTrack?.stop()
         audioTrack?.release()

@@ -67,7 +67,15 @@ android {
             versionNameSuffix "-debug"
         }
         release {
-            signingConfig signingConfigs.release
+            if (keystorePropertiesFile.exists()
+                    && keystoreProperties['storeFile']
+                    && keystoreProperties['storePassword']
+                    && keystoreProperties['releaseAlias']
+                    && keystoreProperties['releasePassword']) {
+                signingConfig signingConfigs.release
+            } else {
+                signingConfig signingConfigs.debug
+            }
             minifyEnabled true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
@@ -88,7 +96,17 @@ android {
 
     // Prevent re-compression of large model files so they can be memory-mapped directly
     aaptOptions {
-        noCompress 'onnx', 'bin'
+        noCompress 'onnx', 'bin', 'json'
+    }
+
+    sourceSets {
+        main {
+            assets.srcDirs += [
+                '../kokoro/src/main/assets',
+                '../open-phonemizer/src/main/assets',
+                '../whisper/src/main/assets'
+            ]
+        }
     }
 
     assetPacks = [':open-phonemizer', ':kokoro', ':whisper']

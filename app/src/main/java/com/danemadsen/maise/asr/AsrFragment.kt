@@ -50,6 +50,7 @@ class AsrFragment : Fragment() {
         return binding.root
     }
 
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
 
@@ -62,6 +63,16 @@ class AsrFragment : Fragment() {
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) { setStatus("Error loading model: ${e.message}") }
             }
+        }
+
+        binding.transcriptionText.setOnTouchListener { v, event ->
+            if (v.canScrollVertically(1) || v.canScrollVertically(-1)) {
+                v.parent.requestDisallowInterceptTouchEvent(true)
+                if ((event.action and android.view.MotionEvent.ACTION_MASK) == android.view.MotionEvent.ACTION_UP) {
+                    v.parent.requestDisallowInterceptTouchEvent(false)
+                }
+            }
+            false
         }
 
         binding.recordButton.setOnClickListener {

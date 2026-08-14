@@ -33,6 +33,9 @@
                 android:layout_height="wrap_content"
                 android:inputType="textMultiLine"
                 android:minLines="4"
+                android:maxLines="6"
+                android:scrollbars="vertical"
+                android:overScrollMode="always"
                 android:gravity="top"
                 android:textColor="@color/on_surface"
                 android:background="@null" />

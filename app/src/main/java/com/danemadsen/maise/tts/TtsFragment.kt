@@ -39,6 +39,7 @@ class TtsFragment : Fragment() {
         return binding.root
     }
 
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
         prefs = requireContext().getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
@@ -59,6 +60,16 @@ class TtsFragment : Fragment() {
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) { setStatus("Error loading models: ${e.message}") }
             }
+        }
+
+        binding.inputText.setOnTouchListener { v, event ->
+            if (v.canScrollVertically(1) || v.canScrollVertically(-1)) {
+                v.parent.requestDisallowInterceptTouchEvent(true)
+                if ((event.action and android.view.MotionEvent.ACTION_MASK) == android.view.MotionEvent.ACTION_UP) {
+                    v.parent.requestDisallowInterceptTouchEvent(false)
+                }
+            }
+            false
         }
 
         binding.speakButton.setOnClickListener { onSpeakClicked() }

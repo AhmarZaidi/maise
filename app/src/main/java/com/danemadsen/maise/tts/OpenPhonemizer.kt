@@ -6,9 +6,9 @@ import ai.onnxruntime.OrtSession
 import android.content.Context
 import android.util.JsonReader
 import com.danemadsen.maise.copyAssetToFile
-import java.io.File
 import java.io.InputStreamReader
 import java.nio.LongBuffer
+import java.util.concurrent.ConcurrentHashMap
 
 private val PUNCTUATION_BEFORE = setOf(".", ",", "!", "?", ";", ":", ")", "]", "}", "\u00BB", "\u201D")
 private val PUNCTUATION_AFTER  = setOf("(", "[", "{", "\u00AB", "\u201C")
@@ -22,11 +22,17 @@ class OpenPhonemizer(context: Context, private val env: OrtEnvironment) {
 
     private val session: OrtSession
     private val dictionary: Map<String, String>
+    private val oovWordCache = ConcurrentHashMap<String, String>()
 
     init {
         val modelFile = copyAssetToFile(context, "open-phonemizer.onnx")
+        val numCores = Runtime.getRuntime().availableProcessors()
+        val intraThreads = (numCores / 2).coerceIn(2, 4)
         val opts = OrtSession.SessionOptions().apply {
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            setIntraOpNumThreads(intraThreads)
+            setMemoryPatternOptimization(true)
+            setCPUArenaAllocator(true)
         }
         session = env.createSession(modelFile.absolutePath, opts)
         dictionary = loadDictionary(context)
@@ -67,7 +73,7 @@ class OpenPhonemizer(context: Context, private val env: OrtEnvironment) {
 
     /**
      * Convert a full sentence to IPA phonemes.
-     * Words are looked up in the dictionary first; unknown words fall back to the model.
+     * Words are looked up in the dictionary first; unknown words fall back to the model with caching.
      */
     fun phonemize(text: String): String {
         val tokens = WORD_REGEX.findAll(normalizeText(text)).map { it.value }.toList()
@@ -95,7 +101,8 @@ class OpenPhonemizer(context: Context, private val env: OrtEnvironment) {
                     sb.append(" ")
                 }
                 val word = token.lowercase()
-                sb.append(dictionary[word] ?: phonemizeWord(word))
+                val phonemes = dictionary[word] ?: oovWordCache.getOrPut(word) { phonemizeWord(word) }
+                sb.append(phonemes)
             }
         }
 
@@ -145,7 +152,7 @@ class OpenPhonemizer(context: Context, private val env: OrtEnvironment) {
     }
 
     fun close() {
+        oovWordCache.clear()
         session.close()
     }
 }
-

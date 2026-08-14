@@ -2,7 +2,6 @@ package com.danemadsen.maise.tts
 
 import android.content.Context
 import android.content.SharedPreferences
-import android.content.res.ColorStateList
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
@@ -52,7 +51,9 @@ class TtsFragment : Fragment() {
     private var synthesisJob: Job? = null
     private var playbackJob: Job? = null
 
+    private val pcmBufferLock = Any()
     private var fullPcmBuffer: ShortArray? = null
+    private var isSynthesisComplete: Boolean = false
     private var currentSamplePosition: Int = 0
     private var playbackState: PlaybackState = PlaybackState.IDLE
     private var isSeekingByUser: Boolean = false
@@ -236,6 +237,7 @@ class TtsFragment : Fragment() {
         cachedSpeed = null
         fullPcmBuffer = null
         currentSamplePosition = 0
+        isSynthesisComplete = false
         playbackState = PlaybackState.IDLE
         updatePlayButtonUI()
         updateProgressDisplay(0, 0)
@@ -244,26 +246,25 @@ class TtsFragment : Fragment() {
     private fun onMainActionButtonClicked() {
         when (playbackState) {
             PlaybackState.IDLE -> {
-                // Not synthesized yet -> Synthesize & Play
                 startSynthesisAndPlayback()
             }
             PlaybackState.SYNTHESIZING -> {
-                // Cancel synthesis
                 synthesisJob?.cancel()
                 synthesisJob = null
+                playbackJob?.cancel()
+                audioTrack?.stop()
+                audioTrack?.flush()
                 playbackState = PlaybackState.IDLE
                 updatePlayButtonUI()
                 setStatus("Synthesis stopped")
             }
             PlaybackState.PLAYING -> {
-                // Pause playback
                 playbackState = PlaybackState.PAUSED
                 audioTrack?.pause()
                 updatePlayButtonUI()
                 setStatus("Paused")
             }
             PlaybackState.PAUSED -> {
-                // Resume playback
                 playbackState = PlaybackState.PLAYING
                 audioTrack?.play()
                 updatePlayButtonUI()
@@ -288,16 +289,21 @@ class TtsFragment : Fragment() {
         prefs.edit().putString(PREF_VOICE, voiceId).apply()
 
         // If audio is already synthesized and cached, simply play it
-        if (text == cachedText && voiceId == cachedVoiceId && currentSpeed == cachedSpeed && fullPcmBuffer != null) {
+        if (text == cachedText && voiceId == cachedVoiceId && currentSpeed == cachedSpeed && fullPcmBuffer != null && isSynthesisComplete) {
             val buffer = fullPcmBuffer!!
             if (currentSamplePosition >= buffer.size) {
                 currentSamplePosition = 0
             }
-            startPlaybackLoop(buffer)
+            startPlaybackLoop()
             return
         }
 
-        // Start synthesis with progress updates and Stop capability
+        synthesisJob?.cancel()
+        playbackJob?.cancel()
+        fullPcmBuffer = null
+        currentSamplePosition = 0
+        isSynthesisComplete = false
+
         playbackState = PlaybackState.SYNTHESIZING
         updatePlayButtonUI()
 
@@ -305,7 +311,6 @@ class TtsFragment : Fragment() {
             try {
                 val sentences = splitSentences(text)
                 val totalSentences = sentences.size
-                val pcmChunks = mutableListOf<ShortArray>()
 
                 withContext(Dispatchers.Main) {
                     setStatus("Synthesizing\u2026 (0/$totalSentences)")
@@ -314,32 +319,52 @@ class TtsFragment : Fragment() {
                 for ((index, sentence) in sentences.withIndex()) {
                     if (!isActive) return@launch
 
-                    val pcm = engine.synthesize(sentence, voiceId, currentSpeed)
-                    pcmChunks.add(pcm)
+                    val chunkPcm = engine.synthesize(sentence, voiceId, currentSpeed)
+                    if (!isActive) return@launch
+
+                    synchronized(pcmBufferLock) {
+                        val old = fullPcmBuffer
+                        if (old == null) {
+                            fullPcmBuffer = chunkPcm
+                        } else {
+                            val merged = ShortArray(old.size + chunkPcm.size)
+                            System.arraycopy(old, 0, merged, 0, old.size)
+                            System.arraycopy(chunkPcm, 0, merged, old.size, chunkPcm.size)
+                            fullPcmBuffer = merged
+                        }
+                    }
+
+                    // Start streaming audio playback immediately after the first chunk is synthesized
+                    if (index == 0) {
+                        withContext(Dispatchers.Main) {
+                            if (playbackState == PlaybackState.SYNTHESIZING) {
+                                startPlaybackLoop()
+                            }
+                        }
+                    }
 
                     withContext(Dispatchers.Main) {
-                        setStatus("Synthesizing\u2026 (${index + 1}/$totalSentences)")
+                        if (playbackState == PlaybackState.PLAYING) {
+                            if (index + 1 == totalSentences) {
+                                setStatus("Playing\u2026")
+                            } else {
+                                setStatus("Playing\u2026 (${index + 1}/$totalSentences)")
+                            }
+                        } else if (playbackState == PlaybackState.SYNTHESIZING) {
+                            setStatus("Synthesizing\u2026 (${index + 1}/$totalSentences)")
+                        }
                     }
                 }
 
-                if (!isActive) return@launch
-
-                val totalSamples = pcmChunks.sumOf { it.size }
-                val mergedBuffer = ShortArray(totalSamples)
-                var offset = 0
-                for (chunk in pcmChunks) {
-                    System.arraycopy(chunk, 0, mergedBuffer, offset, chunk.size)
-                    offset += chunk.size
-                }
-
+                isSynthesisComplete = true
                 cachedText = text
                 cachedVoiceId = voiceId
                 cachedSpeed = currentSpeed
-                fullPcmBuffer = mergedBuffer
-                currentSamplePosition = 0
 
                 withContext(Dispatchers.Main) {
-                    startPlaybackLoop(mergedBuffer)
+                    if (playbackState == PlaybackState.PLAYING) {
+                        setStatus("Playing\u2026")
+                    }
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
@@ -351,42 +376,51 @@ class TtsFragment : Fragment() {
         }
     }
 
-    private fun startPlaybackLoop(buffer: ShortArray) {
+    private fun startPlaybackLoop() {
         playbackJob?.cancel()
         ensureAudioTrack()
 
         playbackState = PlaybackState.PLAYING
         updatePlayButtonUI()
-        setStatus("Playing\u2026")
 
         playbackJob = viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
             audioTrack?.play()
 
-            while (isActive && currentSamplePosition < buffer.size) {
+            while (isActive) {
                 if (playbackState == PlaybackState.PAUSED) {
                     delay(50)
                     continue
                 }
 
-                val count = minOf(CHUNK_SIZE, buffer.size - currentSamplePosition)
-                audioTrack?.write(buffer, currentSamplePosition, count)
-                currentSamplePosition += count
-
-                if (!isSeekingByUser) {
-                    withContext(Dispatchers.Main) {
-                        updateProgressDisplay(currentSamplePosition, buffer.size)
-                    }
+                val buffer: ShortArray?
+                synchronized(pcmBufferLock) {
+                    buffer = fullPcmBuffer
                 }
-            }
+                val bufferSize = buffer?.size ?: 0
 
-            if (currentSamplePosition >= buffer.size) {
-                audioTrack?.stop()
-                withContext(Dispatchers.Main) {
-                    playbackState = PlaybackState.PAUSED
-                    currentSamplePosition = 0
-                    updatePlayButtonUI()
-                    updateProgressDisplay(0, buffer.size)
-                    setStatus("Done")
+                if (buffer != null && currentSamplePosition < bufferSize) {
+                    val count = minOf(CHUNK_SIZE, bufferSize - currentSamplePosition)
+                    audioTrack?.write(buffer, currentSamplePosition, count)
+                    currentSamplePosition += count
+
+                    if (!isSeekingByUser) {
+                        withContext(Dispatchers.Main) {
+                            updateProgressDisplay(currentSamplePosition, bufferSize)
+                        }
+                    }
+                } else if (isSynthesisComplete && currentSamplePosition >= bufferSize && bufferSize > 0) {
+                    audioTrack?.stop()
+                    withContext(Dispatchers.Main) {
+                        playbackState = PlaybackState.PAUSED
+                        currentSamplePosition = 0
+                        updatePlayButtonUI()
+                        updateProgressDisplay(0, bufferSize)
+                        setStatus("Done")
+                    }
+                    break
+                } else {
+                    // Waiting for the next chunk from background synthesizer
+                    delay(30)
                 }
             }
         }

@@ -73,12 +73,6 @@ class TtsFragment : Fragment() {
         }
 
         binding.speakButton.setOnClickListener { onSpeakClicked() }
-        binding.openSettingsButton.setOnClickListener {
-            startActivity(Intent("com.android.settings.TTS_SETTINGS"))
-        }
-        binding.reportButton.setOnClickListener {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/Mobile-Artificial-Intelligence/maise/issues")))
-        }
     }
 
     private fun onSpeakClicked() {

@@ -78,22 +78,6 @@ class AsrFragment : Fragment() {
         binding.recordButton.setOnClickListener {
             if (isRecording) stopRecording() else checkPermissionAndRecord()
         }
-
-        binding.openImeSettingsButton.setOnClickListener {
-            try {
-                startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
-            } catch (e: ActivityNotFoundException) {
-                startActivity(Intent(Settings.ACTION_SETTINGS))
-            }
-        }
-
-        binding.openAsrSettingsButton.setOnClickListener {
-            try {
-                startActivity(Intent(Settings.ACTION_LOCALE_SETTINGS))
-            } catch (_: ActivityNotFoundException) {
-                startActivity(Intent(Settings.ACTION_SETTINGS))
-            }
-        }
     }
 
     // -------------------------------------------------------------------------

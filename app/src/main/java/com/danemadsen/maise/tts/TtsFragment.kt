@@ -102,10 +102,18 @@ class TtsFragment : Fragment() {
         }
 
         binding.inputText.doAfterTextChanged {
+            val hasText = !it.isNullOrEmpty()
+            if (playbackState != PlaybackState.SYNTHESIZING) {
+                binding.btnClearText.visibility = if (hasText) View.VISIBLE else View.GONE
+            }
             val current = it?.toString()?.trim()
             if (current != cachedText && playbackState != PlaybackState.SYNTHESIZING) {
                 invalidateAudioCache()
             }
+        }
+
+        binding.btnClearText.setOnClickListener {
+            binding.inputText.text?.clear()
         }
 
         binding.btnSpeedDown.setOnClickListener {
@@ -429,6 +437,30 @@ class TtsFragment : Fragment() {
 
     private fun updatePlayButtonUI() {
         val b = _binding ?: return
+        val isSynthesizing = (playbackState == PlaybackState.SYNTHESIZING)
+
+        // Input and Clear button state
+        b.inputText.isEnabled = !isSynthesizing
+        b.btnClearText.isEnabled = !isSynthesizing
+        b.btnClearText.visibility = if (!isSynthesizing && !b.inputText.text.isNullOrEmpty()) View.VISIBLE else View.GONE
+
+        // Scrub bar and time labels
+        b.audioSeekBar.isEnabled = !isSynthesizing
+        b.audioSeekBar.alpha = if (isSynthesizing) 0.35f else 1.0f
+        b.timeText.alpha = if (isSynthesizing) 0.35f else 1.0f
+
+        // Controls and adjustments
+        b.btnReplay5.isEnabled = !isSynthesizing
+        b.btnForward5.isEnabled = !isSynthesizing
+        b.btnSpeedDown.isEnabled = !isSynthesizing
+        b.btnSpeedUp.isEnabled = !isSynthesizing
+
+        // Voice chips
+        for (i in 0 until b.voiceChipGroup.childCount) {
+            b.voiceChipGroup.getChildAt(i).isEnabled = !isSynthesizing
+        }
+
+        // Action button text and icon
         when (playbackState) {
             PlaybackState.IDLE -> {
                 b.btnPlayPause.text = "Synthesize"

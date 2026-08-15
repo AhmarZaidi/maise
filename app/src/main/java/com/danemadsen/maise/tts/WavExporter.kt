@@ -1,15 +1,15 @@
 package com.danemadsen.maise.tts
 
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
-import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 object WavExporter {
 
     /**
-     * Writes 16-bit mono PCM samples to a standard WAV audio file.
+     * High-speed direct buffer writing of 16-bit mono PCM samples to a standard WAV file.
      */
     fun writeWavFile(pcm: ShortArray, sampleRate: Int, outputFile: File) {
         val totalAudioLen = pcm.size * 2L
@@ -18,7 +18,7 @@ object WavExporter {
         val byteRate = sampleRate * channels * 2L
 
         outputFile.parentFile?.mkdirs()
-        FileOutputStream(outputFile).use { out ->
+        BufferedOutputStream(FileOutputStream(outputFile), 65536).use { out ->
             val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
 
             // RIFF/WAVE header
@@ -42,18 +42,19 @@ object WavExporter {
 
             out.write(header.array())
 
-            // Write PCM samples in chunks of 4096 bytes
-            val byteBuf = ByteBuffer.allocate(8192).order(ByteOrder.LITTLE_ENDIAN)
-            for (sample in pcm) {
-                if (!byteBuf.hasRemaining()) {
-                    out.write(byteBuf.array(), 0, byteBuf.position())
-                    byteBuf.clear()
+            // Fast bulk byte conversion (8192 shorts = 16384 bytes per batch)
+            val byteBuffer = ByteBuffer.allocate(16384).order(ByteOrder.LITTLE_ENDIAN)
+            var offset = 0
+            while (offset < pcm.size) {
+                val count = minOf(8192, pcm.size - offset)
+                byteBuffer.clear()
+                for (i in 0 until count) {
+                    byteBuffer.putShort(pcm[offset + i])
                 }
-                byteBuf.putShort(sample)
+                out.write(byteBuffer.array(), 0, count * 2)
+                offset += count
             }
-            if (byteBuf.position() > 0) {
-                out.write(byteBuf.array(), 0, byteBuf.position())
-            }
+            out.flush()
         }
     }
 }

@@ -4,11 +4,14 @@ import android.content.Context
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 
 class VoiceNoteExportManager(
     private val context: Context,
@@ -48,29 +51,71 @@ class VoiceNoteExportManager(
 
         isCurrentlyExporting = true
 
+        // Immediately notify UI of 0% progress on tap
+        onProgress(0, chunks.size, 0)
+
         exportJob = scope.launch(Dispatchers.IO) {
             try {
                 val totalChunks = chunks.size
-                val pcmList = mutableListOf<ShortArray>()
-                val timings = mutableListOf<ChunkTiming>()
+
+                // 1. Fast pre-phonemization pass
+                val chunkPhonemes = chunks.map { chunk ->
+                    if (!isActive || !isCurrentlyExporting) return@launch
+                    ttsEngine.phonemizer.phonemize(chunk.text)
+                }
+
+                // 2. Parallel 2-Worker Pipelined Synthesis Pool
+                val pcmResults = arrayOfNulls<ShortArray>(totalChunks)
+                val completedCount = AtomicInteger(0)
+
+                // Channel queue for chunk tasks
+                val taskChannel = Channel<Int>(totalChunks)
+                for (i in 0 until totalChunks) {
+                    taskChannel.send(i)
+                }
+                taskChannel.close()
+
+                // Spawn 2 parallel worker coroutines
+                val workerCount = minOf(2, totalChunks)
+                val workers = (0 until workerCount).map { workerId ->
+                    async(Dispatchers.Default) {
+                        for (chunkIdx in taskChannel) {
+                            if (!isActive || !isCurrentlyExporting) break
+
+                            val phonemes = chunkPhonemes[chunkIdx]
+                            val pcm = ttsEngine.synthesizePhonemesWorker(workerId, phonemes, voiceId, speed)
+                            if (!isActive || !isCurrentlyExporting) break
+
+                            pcmResults[chunkIdx] = pcm
+                            val done = completedCount.incrementAndGet()
+                            val percent = (done * 100) / totalChunks
+
+                            withContext(Dispatchers.Main) {
+                                if (isCurrentlyExporting) {
+                                    onProgress(done, totalChunks, percent)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Await all workers
+                workers.forEach { it.await() }
+
+                if (!isActive || !isCurrentlyExporting || pcmResults.any { it == null }) {
+                    isCurrentlyExporting = false
+                    withContext(Dispatchers.Main) { onCancelled() }
+                    return@launch
+                }
+
+                // 3. Assemble audio and calculate chunk timing metadata
                 var totalSamples = 0L
+                val timings = mutableListOf<ChunkTiming>()
 
-                for ((idx, chunk) in chunks.withIndex()) {
-                    if (!isActive || !isCurrentlyExporting) {
-                        isCurrentlyExporting = false
-                        withContext(Dispatchers.Main) { onCancelled() }
-                        return@launch
-                    }
-
+                for (i in 0 until totalChunks) {
+                    val pcm = pcmResults[i] ?: ShortArray(0)
+                    val chunk = chunks[i]
                     val startMs = (totalSamples * 1000L) / SAMPLE_RATE
-                    val pcm = ttsEngine.synthesize(chunk.text, voiceId, speed)
-                    if (!isActive || !isCurrentlyExporting) {
-                        isCurrentlyExporting = false
-                        withContext(Dispatchers.Main) { onCancelled() }
-                        return@launch
-                    }
-
-                    pcmList.add(pcm)
                     totalSamples += pcm.size
                     val endMs = (totalSamples * 1000L) / SAMPLE_RATE
 
@@ -82,24 +127,18 @@ class VoiceNoteExportManager(
                             endMs = endMs
                         )
                     )
-
-                    val percent = ((idx + 1) * 100) / totalChunks
-                    withContext(Dispatchers.Main) {
-                        if (isCurrentlyExporting) {
-                            onProgress(idx + 1, totalChunks, percent)
-                        }
-                    }
                 }
 
-                // Merge all PCM chunks
+                // 4. Merge PCM array
                 val mergedPcm = ShortArray(totalSamples.toInt())
                 var offset = 0
-                for (pcm in pcmList) {
-                    System.arraycopy(pcm, 0, mergedPcm, offset, pcm.size)
-                    offset += pcm.size
+                for (pcm in pcmResults) {
+                    val arr = pcm ?: continue
+                    System.arraycopy(arr, 0, mergedPcm, offset, arr.size)
+                    offset += arr.size
                 }
 
-                // Write WAV file
+                // 5. Fast bulk WAV file writing
                 val audioFile = File(File(context.filesDir, "exports/audio"), audioFileName)
                 WavExporter.writeWavFile(mergedPcm, SAMPLE_RATE, audioFile)
 
@@ -118,7 +157,7 @@ class VoiceNoteExportManager(
 
                 repository.saveNote(note)
 
-                // Clear exporting flag before notifying caller on Main thread
+                // Clear exporting state before notifying caller on Main thread
                 isCurrentlyExporting = false
 
                 withContext(Dispatchers.Main) {

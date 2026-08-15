@@ -14,6 +14,7 @@ import java.util.concurrent.ConcurrentHashMap
 private const val STYLE_DIM = 256
 private const val MAX_PHONEME_LENGTH = 510
 const val SAMPLE_RATE = 24000
+private const val OPTIMAL_CHUNK_CHAR_LIMIT = 350
 
 data class TextChunk(
     val index: Int,
@@ -30,8 +31,8 @@ data class TextChunk(
 }
 
 /**
- * Splits input text into optimal sentence chunks with exact character offsets
- * to enable real-time sentence highlighting, auto-scrolling, and mid-stream adjustments.
+ * Splits input text into optimal sentence chunks (up to ~350 characters)
+ * to maximize ONNX throughput and reduce graph invocation overhead.
  */
 fun createTextChunks(text: String): List<TextChunk> {
     val rawMatches = Regex("(?<=[.!?\\n])(?:\\s+|$)").split(text)
@@ -54,7 +55,7 @@ fun createTextChunks(text: String): List<TextChunk> {
             currentChunkText.append(trimmed)
             chunkStartChar = sentenceStart
             chunkEndChar = sentenceEnd
-        } else if (currentChunkText.length + trimmed.length + 1 <= 200) {
+        } else if (currentChunkText.length + trimmed.length + 1 <= OPTIMAL_CHUNK_CHAR_LIMIT) {
             currentChunkText.append(" ").append(trimmed)
             chunkEndChar = sentenceEnd
         } else {
@@ -91,14 +92,20 @@ fun splitSentences(text: String): List<String> {
 }
 
 /**
- * Full Kokoro TTS pipeline with multi-threading and style embedding caching.
+ * High-performance Kokoro TTS neural synthesis pipeline with multi-threading,
+ * dual-session parallel inference, style caching, zero-allocation tokenization,
+ * and direct PCM conversion.
  */
 class KokoroTTS(private val context: Context) {
 
     private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
-    private val phonemizer: OpenPhonemizer
-    private val session: OrtSession
+    val phonemizer: OpenPhonemizer
+
+    // Dual ONNX sessions to support parallel chunk synthesis during export
+    private val sessionA: OrtSession
+    private val sessionB: OrtSession
     private val voiceCache = ConcurrentHashMap<String, FloatArray>()
+
     @Volatile
     private var isClosed = false
 
@@ -108,74 +115,111 @@ class KokoroTTS(private val context: Context) {
         val modelFile = copyAssetToFile(context, "kokoro-quantized.onnx")
         val numCores = Runtime.getRuntime().availableProcessors()
         val intraThreads = (numCores / 2).coerceIn(2, 4)
-        val opts = OrtSession.SessionOptions().apply {
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            setIntraOpNumThreads(intraThreads)
-            setMemoryPatternOptimization(true)
-            setCPUArenaAllocator(true)
+
+        fun createOpts(): OrtSession.SessionOptions {
+            return OrtSession.SessionOptions().apply {
+                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                setIntraOpNumThreads(intraThreads)
+                setMemoryPatternOptimization(true)
+                setCPUArenaAllocator(true)
+            }
         }
-        session = env.createSession(modelFile.absolutePath, opts)
+
+        sessionA = env.createSession(modelFile.absolutePath, createOpts())
+        sessionB = env.createSession(modelFile.absolutePath, createOpts())
     }
 
     /**
      * Synthesize [text] using [voiceId] at [speed] (1.0 = normal).
      * Returns raw 16-bit PCM samples at [SAMPLE_RATE] Hz, mono.
      */
-    @Synchronized
     fun synthesize(text: String, voiceId: String, speed: Float = 1.0f): ShortArray {
         if (isClosed) return ShortArray(0)
         return try {
-            // 1. Phonemize
             val phonemes = phonemizer.phonemize(text)
             if (isClosed || phonemes.isEmpty()) return ShortArray(0)
 
-            // 2. Tokenize phonemes (wraps with special token 0 on both ends)
-            val tokens = OpenPhonemizerOutputTokenizer.encode(phonemes)
-            if (tokens.isEmpty()) return ShortArray(0)
-
-            // n_tokens is phoneme count without the two wrapping special tokens, capped at 509
-            val nTokens = minOf(maxOf(tokens.size - 2, 0), MAX_PHONEME_LENGTH - 1)
-
-            // 3. Load voice style embedding from memory cache
-            val styleData = loadVoiceStyle(voiceId, nTokens)
-
-            // 4. Build ONNX inputs
-            val inputIdsBuf = LongBuffer.wrap(LongArray(tokens.size) { tokens[it].toLong() })
-            val inputIds = OnnxTensor.createTensor(env, inputIdsBuf, longArrayOf(1, tokens.size.toLong()))
-
-            val styleBuf = FloatBuffer.wrap(styleData)
-            val style = OnnxTensor.createTensor(env, styleBuf, longArrayOf(1, STYLE_DIM.toLong()))
-
-            val speedBuf = FloatBuffer.wrap(floatArrayOf(speed))
-            val speedTensor = OnnxTensor.createTensor(env, speedBuf, longArrayOf(1))
-
-            // 5. Run inference
-            val inputs = mapOf(
-                "input_ids" to inputIds,
-                "style"     to style,
-                "speed"     to speedTensor,
-            )
-            val results = session.run(inputs)
-
-            // 6. Extract waveform — shape [1, N] or [N]
-            val waveform: FloatArray = extractWaveform(results[0].value)
-
-            inputIds.close()
-            style.close()
-            speedTensor.close()
-            results.close()
-
-            // 7. Fast Direct Float32 [-1, 1] -> Int16 PCM conversion without intermediate allocations
-            val pcm = ShortArray(waveform.size)
-            for (i in waveform.indices) {
-                val sample = waveform[i]
-                pcm[i] = if (sample >= 1.0f) 32767
-                else if (sample <= -1.0f) -32767
-                else (sample * 32767f).toInt().toShort()
-            }
-            pcm
+            synthesizePhonemesWithSession(sessionA, phonemes, voiceId, speed)
         } catch (e: Exception) {
             ShortArray(0)
+        }
+    }
+
+    /**
+     * Direct phoneme-level synthesis on primary session.
+     */
+    fun synthesizePhonemes(phonemes: String, voiceId: String, speed: Float = 1.0f): ShortArray {
+        return synthesizePhonemesWithSession(sessionA, phonemes, voiceId, speed)
+    }
+
+    /**
+     * Direct phoneme-level synthesis with specific session (0 for sessionA, 1 for sessionB).
+     * Enables parallel multi-chunk synthesis for fast exports.
+     */
+    fun synthesizePhonemesWorker(workerIndex: Int, phonemes: String, voiceId: String, speed: Float = 1.0f): ShortArray {
+        val targetSession = if (workerIndex % 2 == 0) sessionA else sessionB
+        return synthesizePhonemesWithSession(targetSession, phonemes, voiceId, speed)
+    }
+
+    private fun synthesizePhonemesWithSession(
+        session: OrtSession,
+        phonemes: String,
+        voiceId: String,
+        speed: Float
+    ): ShortArray {
+        if (isClosed || phonemes.isEmpty()) return ShortArray(0)
+
+        synchronized(session) {
+            if (isClosed) return ShortArray(0)
+            return try {
+                // 1. Zero-allocation Tokenize phonemes
+                val tokens = OpenPhonemizerOutputTokenizer.encode(phonemes)
+                if (tokens.isEmpty()) return ShortArray(0)
+
+                // n_tokens is phoneme count without the two wrapping special tokens, capped at 509
+                val nTokens = minOf(maxOf(tokens.size - 2, 0), MAX_PHONEME_LENGTH - 1)
+
+                // 2. Load voice style embedding from memory cache
+                val styleData = loadVoiceStyle(voiceId, nTokens)
+
+                // 3. Build ONNX inputs
+                val inputIdsBuf = LongBuffer.wrap(LongArray(tokens.size) { tokens[it].toLong() })
+                val inputIds = OnnxTensor.createTensor(env, inputIdsBuf, longArrayOf(1, tokens.size.toLong()))
+
+                val styleBuf = FloatBuffer.wrap(styleData)
+                val style = OnnxTensor.createTensor(env, styleBuf, longArrayOf(1, STYLE_DIM.toLong()))
+
+                val speedBuf = FloatBuffer.wrap(floatArrayOf(speed))
+                val speedTensor = OnnxTensor.createTensor(env, speedBuf, longArrayOf(1))
+
+                // 4. Run inference
+                val inputs = mapOf(
+                    "input_ids" to inputIds,
+                    "style"     to style,
+                    "speed"     to speedTensor,
+                )
+                val results = session.run(inputs)
+
+                // 5. Extract waveform — shape [1, N] or [N]
+                val waveform: FloatArray = extractWaveform(results[0].value)
+
+                inputIds.close()
+                style.close()
+                speedTensor.close()
+                results.close()
+
+                // 6. Fast direct Float32 [-1, 1] -> Int16 PCM conversion
+                val pcm = ShortArray(waveform.size)
+                for (i in waveform.indices) {
+                    val sample = waveform[i]
+                    pcm[i] = if (sample >= 1.0f) 32767
+                    else if (sample <= -1.0f) -32767
+                    else (sample * 32767f).toInt().toShort()
+                }
+                pcm
+            } catch (e: Exception) {
+                ShortArray(0)
+            }
         }
     }
 
@@ -209,14 +253,14 @@ class KokoroTTS(private val context: Context) {
         else -> FloatArray(0)
     }
 
-    @Synchronized
     fun close() {
         if (isClosed) return
         isClosed = true
         voiceCache.clear()
         try {
             phonemizer.close()
-            session.close()
+            sessionA.close()
+            sessionB.close()
         } catch (e: Exception) {
             // Ignored
         }

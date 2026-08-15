@@ -135,31 +135,38 @@ internal val tokenizer = TokenizerConfig(
     languages = setOf("en_us"),
 )
 
+private val CHAR_TO_INPUT_TOKEN = IntArray(128) { -1 }.apply {
+    for ((str, id) in tokenizer.textSymbols) {
+        if (str.length == 1) {
+            val c = str[0].code
+            if (c < 128) {
+                this[c] = id
+            }
+        }
+    }
+}
+
+private const val LANG_TOKEN = 1 // <en_us>
+private const val END_TOKEN  = 2 // <end>
+
 fun encode(text: String): IntArray {
-    // Mirror JS: text.toLowerCase().replace(/ /g, "_").trim()
     val cleaned = text
         .lowercase()
-        .replace(" ", "_")
+        .replace(' ', '_')
         .trim()
 
     val out = ArrayList<Int>(cleaned.length * tokenizer.charRepeats + 2)
+    out.add(LANG_TOKEN)
 
-    // Start token
-    val langToken = tokenizer.textSymbols["<en_us>"]
-        ?: error("Missing <en_us> in textSymbols")
-    out.add(langToken)
-
-    // Push repeated chars
-    for (ch in cleaned) {
-        val code = tokenizer.textSymbols[ch.toString()] ?: continue
-        repeat(tokenizer.charRepeats) { out.add(code) }
+    for (i in 0 until cleaned.length) {
+        val c = cleaned[i].code
+        val code = if (c < 128) CHAR_TO_INPUT_TOKEN[c] else -1
+        if (code != -1) {
+            repeat(tokenizer.charRepeats) { out.add(code) }
+        }
     }
 
-    // End token
-    val endToken = tokenizer.textSymbols["<end>"]
-        ?: error("Missing <end> in textSymbols")
-    out.add(endToken)
-
+    out.add(END_TOKEN)
     return out.toIntArray()
 }
 
@@ -168,10 +175,8 @@ fun decode(ids: IntArray): String {
 
     for (id in ids) {
         val ch = tokenizer.phonemeSymbols[id] ?: break
-
         if (ch == "<end>") break
 
-        // Skip language tags like <en_us> if listed in languages
         if (ch.startsWith("<") && ch.endsWith(">")) {
             val inner = ch.substring(1, ch.length - 1)
             if (inner in tokenizer.languages) continue

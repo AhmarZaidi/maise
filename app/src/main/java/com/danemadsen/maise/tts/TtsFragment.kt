@@ -527,6 +527,7 @@ class TtsFragment : Fragment() {
                 _binding?.let { b ->
                     b.btnExport.text = "($percent%)"
                     b.btnExport.setIconResource(R.drawable.ic_clear)
+                    b.btnExport.iconPadding = (4 * resources.displayMetrics.density).toInt()
                     b.btnExport.layoutParams = b.btnExport.layoutParams.apply {
                         width = ViewGroup.LayoutParams.WRAP_CONTENT
                     }
@@ -539,6 +540,7 @@ class TtsFragment : Fragment() {
                 _binding?.let { b ->
                     b.btnExport.text = ""
                     b.btnExport.setIconResource(R.drawable.ic_export)
+                    b.btnExport.iconPadding = 0
                     b.btnExport.layoutParams = b.btnExport.layoutParams.apply {
                         width = (32 * resources.displayMetrics.density).toInt()
                     }
@@ -558,6 +560,7 @@ class TtsFragment : Fragment() {
                 _binding?.let { b ->
                     b.btnExport.text = ""
                     b.btnExport.setIconResource(R.drawable.ic_export)
+                    b.btnExport.iconPadding = 0
                     b.btnExport.layoutParams = b.btnExport.layoutParams.apply {
                         width = (32 * resources.displayMetrics.density).toInt()
                     }
@@ -571,6 +574,7 @@ class TtsFragment : Fragment() {
                 _binding?.let { b ->
                     b.btnExport.text = ""
                     b.btnExport.setIconResource(R.drawable.ic_export)
+                    b.btnExport.iconPadding = 0
                     b.btnExport.layoutParams = b.btnExport.layoutParams.apply {
                         width = (32 * resources.displayMetrics.density).toInt()
                     }
@@ -827,11 +831,23 @@ class TtsFragment : Fragment() {
         if (!isExporting) {
             b.btnExport.text = ""
             b.btnExport.setIconResource(R.drawable.ic_export)
+            b.btnExport.iconPadding = 0
             b.btnExport.layoutParams = b.btnExport.layoutParams.apply {
                 width = (32 * resources.displayMetrics.density).toInt()
             }
             b.btnExport.setPadding(0, 0, 0, 0)
             TooltipCompat.setTooltipText(b.btnExport, "Export Voice Note")
+        } else {
+            val percent = exportManager?.currentProgressPercent ?: 0
+            b.btnExport.text = "($percent%)"
+            b.btnExport.setIconResource(R.drawable.ic_clear)
+            b.btnExport.iconPadding = (4 * resources.displayMetrics.density).toInt()
+            b.btnExport.layoutParams = b.btnExport.layoutParams.apply {
+                width = ViewGroup.LayoutParams.WRAP_CONTENT
+            }
+            val padH = (8 * resources.displayMetrics.density).toInt()
+            b.btnExport.setPadding(padH, 0, padH, 0)
+            TooltipCompat.setTooltipText(b.btnExport, "Cancel Export")
         }
     }
 

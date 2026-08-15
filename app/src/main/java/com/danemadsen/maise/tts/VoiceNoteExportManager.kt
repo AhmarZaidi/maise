@@ -12,7 +12,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
-import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 
 class VoiceNoteExportManager private constructor(private val context: Context) {
@@ -72,17 +71,19 @@ class VoiceNoteExportManager private constructor(private val context: Context) {
         voiceId: String,
         speed: Float,
         ttsEngine: KokoroTTS,
-        onProgress: (current: Int, total: Int, percent: Int) -> Unit,
-        onComplete: (note: ExportedVoiceNote) -> Unit,
-        onError: (error: String) -> Unit,
-        onCancelled: () -> Unit
+        onProgress: ((current: Int, total: Int, percent: Int) -> Unit)? = null,
+        onComplete: ((note: ExportedVoiceNote) -> Unit)? = null,
+        onError: ((error: String) -> Unit)? = null,
+        onCancelled: (() -> Unit)? = null
     ) {
         cancelExport()
-        setListeners(onProgress, onComplete, onError, onCancelled)
+        if (onProgress != null || onComplete != null || onError != null || onCancelled != null) {
+            setListeners(onProgress, onComplete, onError, onCancelled)
+        }
 
         val chunks = createTextChunks(text)
         if (chunks.isEmpty()) {
-            onError("No text to export")
+            onErrorListener?.invoke("No text to export")
             return
         }
 
@@ -95,7 +96,7 @@ class VoiceNoteExportManager private constructor(private val context: Context) {
         currentProgressPercent = 0
 
         // Immediately notify UI of 0% progress on tap
-        onProgress(0, chunks.size, 0)
+        onProgressListener?.invoke(0, chunks.size, 0)
 
         exportJob = appScope.launch(Dispatchers.IO) {
             try {
@@ -145,6 +146,7 @@ class VoiceNoteExportManager private constructor(private val context: Context) {
 
                 if (!isActive || !isCurrentlyExporting || pcmResults.any { it == null }) {
                     isCurrentlyExporting = false
+                    currentProgressPercent = 0
                     withContext(Dispatchers.Main) { onCancelledListener?.invoke() }
                     return@launch
                 }
@@ -199,12 +201,14 @@ class VoiceNoteExportManager private constructor(private val context: Context) {
                 repository.saveNote(note)
 
                 isCurrentlyExporting = false
+                currentProgressPercent = 100
 
                 withContext(Dispatchers.Main) {
                     onCompleteListener?.invoke(note)
                 }
             } catch (e: Exception) {
                 isCurrentlyExporting = false
+                currentProgressPercent = 0
                 withContext(Dispatchers.Main) {
                     onErrorListener?.invoke(e.message ?: "Unknown export error")
                 }

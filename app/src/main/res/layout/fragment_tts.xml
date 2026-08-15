@@ -91,6 +91,8 @@
         android:layout_width="0dp"
         android:layout_height="wrap_content"
         android:orientation="vertical"
+        android:clipChildren="false"
+        android:clipToPadding="false"
         app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintEnd_toEndOf="parent">
@@ -235,7 +237,13 @@
         <androidx.constraintlayout.widget.ConstraintLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:minHeight="36dp">
+            android:minHeight="40dp"
+            android:paddingStart="4dp"
+            android:paddingEnd="4dp"
+            android:paddingTop="4dp"
+            android:paddingBottom="4dp"
+            android:clipChildren="false"
+            android:clipToPadding="false">
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnExport"
@@ -250,7 +258,7 @@
                 app:icon="@drawable/ic_export"
                 app:iconSize="16dp"
                 app:iconGravity="textStart"
-                app:iconPadding="4dp"
+                app:iconPadding="0dp"
                 app:iconTint="@color/on_surface"
                 android:textColor="@color/on_surface"
                 app:backgroundTint="@color/surface_variant"

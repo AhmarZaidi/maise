@@ -15,34 +15,79 @@ private const val STYLE_DIM = 256
 private const val MAX_PHONEME_LENGTH = 510
 const val SAMPLE_RATE = 24000
 
+data class TextChunk(
+    val index: Int,
+    val text: String,
+    val startCharIndex: Int,
+    val endCharIndex: Int,
+    var startSample: Int = 0,
+    var endSample: Int = 0,
+    var pcm: ShortArray? = null,
+    var voiceId: String? = null,
+    var speed: Float? = null
+) {
+    val sampleCount: Int get() = endSample - startSample
+}
+
 /**
- * Splits input text into optimal sentence chunks (up to ~250 characters)
- * to maximize ONNX throughput and minimize per-sentence invocation overhead.
+ * Splits input text into optimal sentence chunks with exact character offsets
+ * to enable real-time sentence highlighting, auto-scrolling, and mid-stream adjustments.
  */
-fun splitSentences(text: String): List<String> {
-    val raw = text.split(Regex("(?<=[.!?\\n])(?:\\s+|$)"))
-        .map { it.trim() }
-        .filter { it.isNotEmpty() }
+fun createTextChunks(text: String): List<TextChunk> {
+    val rawMatches = Regex("(?<=[.!?\\n])(?:\\s+|$)").split(text)
+    val chunks = mutableListOf<TextChunk>()
 
-    if (raw.isEmpty()) return emptyList()
+    var searchOffset = 0
+    var currentChunkText = StringBuilder()
+    var chunkStartChar = -1
+    var chunkEndChar = -1
 
-    val chunks = mutableListOf<String>()
-    var currentChunk = StringBuilder()
+    for (rawSentence in rawMatches) {
+        val trimmed = rawSentence.trim()
+        if (trimmed.isEmpty()) continue
 
-    for (sentence in raw) {
-        if (currentChunk.isEmpty()) {
-            currentChunk.append(sentence)
-        } else if (currentChunk.length + sentence.length + 1 <= 250) {
-            currentChunk.append(" ").append(sentence)
+        val sentenceStart = text.indexOf(trimmed, searchOffset).takeIf { it >= 0 } ?: searchOffset
+        val sentenceEnd = sentenceStart + trimmed.length
+        searchOffset = sentenceEnd
+
+        if (currentChunkText.isEmpty()) {
+            currentChunkText.append(trimmed)
+            chunkStartChar = sentenceStart
+            chunkEndChar = sentenceEnd
+        } else if (currentChunkText.length + trimmed.length + 1 <= 200) {
+            currentChunkText.append(" ").append(trimmed)
+            chunkEndChar = sentenceEnd
         } else {
-            chunks.add(currentChunk.toString())
-            currentChunk = StringBuilder(sentence)
+            chunks.add(
+                TextChunk(
+                    index = chunks.size,
+                    text = currentChunkText.toString(),
+                    startCharIndex = chunkStartChar,
+                    endCharIndex = chunkEndChar
+                )
+            )
+            currentChunkText = StringBuilder(trimmed)
+            chunkStartChar = sentenceStart
+            chunkEndChar = sentenceEnd
         }
     }
-    if (currentChunk.isNotEmpty()) {
-        chunks.add(currentChunk.toString())
+
+    if (currentChunkText.isNotEmpty()) {
+        chunks.add(
+            TextChunk(
+                index = chunks.size,
+                text = currentChunkText.toString(),
+                startCharIndex = chunkStartChar,
+                endCharIndex = chunkEndChar
+            )
+        )
     }
+
     return chunks
+}
+
+fun splitSentences(text: String): List<String> {
+    return createTextChunks(text).map { it.text }
 }
 
 /**

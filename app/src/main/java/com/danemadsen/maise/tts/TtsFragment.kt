@@ -6,10 +6,13 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.os.Bundle
+import android.text.Spannable
+import android.text.style.BackgroundColorSpan
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.SeekBar
+import androidx.appcompat.widget.TooltipCompat
 import androidx.core.content.ContextCompat
 import androidx.core.widget.doAfterTextChanged
 import androidx.fragment.app.Fragment
@@ -35,7 +38,6 @@ private const val CHUNK_SIZE = 2400 // 100ms of audio at 24kHz
 
 enum class PlaybackState {
     IDLE,
-    SYNTHESIZING,
     PLAYING,
     PAUSED
 }
@@ -52,6 +54,7 @@ class TtsFragment : Fragment() {
     private var playbackJob: Job? = null
 
     private val pcmBufferLock = Any()
+    private var activeChunks: List<TextChunk> = emptyList()
     private var fullPcmBuffer: ShortArray? = null
     private var isSynthesisComplete: Boolean = false
     private var currentSamplePosition: Int = 0
@@ -61,8 +64,10 @@ class TtsFragment : Fragment() {
     private var currentSpeed: Float = 1.0f
     private var selectedVoiceId: String = DEFAULT_VOICE_ID
     private var cachedText: String? = null
-    private var cachedVoiceId: String? = null
-    private var cachedSpeed: Float? = null
+    private var lastHighlightedChunkIndex: Int = -1
+
+    private val isSynthesizingActive: Boolean
+        get() = synthesisJob?.isActive == true
 
     override fun onCreateView(
         inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?
@@ -104,35 +109,42 @@ class TtsFragment : Fragment() {
 
         binding.inputText.doAfterTextChanged {
             val hasText = !it.isNullOrEmpty()
-            if (playbackState != PlaybackState.SYNTHESIZING) {
+            if (playbackState == PlaybackState.IDLE || playbackState == PlaybackState.PAUSED) {
                 binding.btnClearText.visibility = if (hasText) View.VISIBLE else View.GONE
             }
             val current = it?.toString()?.trim()
-            if (current != cachedText && playbackState != PlaybackState.SYNTHESIZING) {
+            if (current != cachedText) {
                 invalidateAudioCache()
             }
         }
 
         binding.btnClearText.setOnClickListener {
-            binding.inputText.text?.clear()
+            if (playbackState == PlaybackState.IDLE || playbackState == PlaybackState.PAUSED) {
+                binding.inputText.text?.clear()
+                clearTextHighlight()
+            }
         }
 
         binding.btnSpeedDown.setOnClickListener {
             val step = getSpeedStep()
-            currentSpeed = ((currentSpeed - step) * 100).roundToInt() / 100f
-            currentSpeed = maxOf(0.25f, currentSpeed)
-            prefs.edit().putFloat(PREF_SPEED, currentSpeed).apply()
-            updateSpeedDisplay()
-            invalidateAudioCache()
+            val newSpeed = maxOf(0.25f, ((currentSpeed - step) * 100).roundToInt() / 100f)
+            if (newSpeed != currentSpeed) {
+                currentSpeed = newSpeed
+                prefs.edit().putFloat(PREF_SPEED, currentSpeed).apply()
+                updateSpeedDisplay()
+                onMidStreamParameterChanged()
+            }
         }
 
         binding.btnSpeedUp.setOnClickListener {
             val step = getSpeedStep()
-            currentSpeed = ((currentSpeed + step) * 100).roundToInt() / 100f
-            currentSpeed = minOf(3.00f, currentSpeed)
-            prefs.edit().putFloat(PREF_SPEED, currentSpeed).apply()
-            updateSpeedDisplay()
-            invalidateAudioCache()
+            val newSpeed = minOf(3.00f, ((currentSpeed + step) * 100).roundToInt() / 100f)
+            if (newSpeed != currentSpeed) {
+                currentSpeed = newSpeed
+                prefs.edit().putFloat(PREF_SPEED, currentSpeed).apply()
+                updateSpeedDisplay()
+                onMidStreamParameterChanged()
+            }
         }
 
         binding.audioSeekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
@@ -159,9 +171,14 @@ class TtsFragment : Fragment() {
 
         binding.btnReplay5.setOnClickListener { seekBySeconds(-5) }
         binding.btnForward5.setOnClickListener { seekBySeconds(5) }
-        binding.btnPlayPause.setOnClickListener { onMainActionButtonClicked() }
 
-        updatePlayButtonUI()
+        // Main Play / Pause button
+        binding.btnPlayPause.setOnClickListener { onMainPlayPauseClicked() }
+
+        // Dedicated bottom-right circular synthesis button
+        binding.btnSynthesisControl.setOnClickListener { onSynthesisControlClicked() }
+
+        updateUI()
     }
 
     private fun setupVoiceChips() {
@@ -198,14 +215,13 @@ class TtsFragment : Fragment() {
                 if (selectedVoiceId != voice.id) {
                     selectedVoiceId = voice.id
                     prefs.edit().putString(PREF_VOICE, voice.id).apply()
-                    invalidateAudioCache()
+                    onMidStreamParameterChanged()
                 }
             }
 
             chipGroup.addView(chip)
         }
 
-        // Scroll to the selected chip on initial layout
         selectedChip?.let { chip ->
             binding.voiceScrollView.post {
                 binding.voiceScrollView.smoothScrollTo(chip.left - 40, 0)
@@ -231,146 +247,254 @@ class TtsFragment : Fragment() {
         if (playbackState == PlaybackState.PLAYING || playbackState == PlaybackState.PAUSED) {
             playbackJob?.cancel()
             audioTrack?.stop()
+            audioTrack?.flush()
         }
+        synthesisJob?.cancel()
+        synthesisJob = null
         cachedText = null
-        cachedVoiceId = null
-        cachedSpeed = null
+        activeChunks = emptyList()
         fullPcmBuffer = null
         currentSamplePosition = 0
         isSynthesisComplete = false
         playbackState = PlaybackState.IDLE
-        updatePlayButtonUI()
+        clearTextHighlight()
+        updateUI()
         updateProgressDisplay(0, 0)
     }
 
-    private fun onMainActionButtonClicked() {
+    /**
+     * Handles dynamic speed or voice switching mid-stream:
+     * Retains chunks up to current playback, invalidates subsequent chunks,
+     * and resumes background synthesis from the next chunk forward with new parameters.
+     */
+    private fun onMidStreamParameterChanged() {
+        if (playbackState == PlaybackState.IDLE) {
+            return
+        }
+
+        val engine = tts ?: return
+        val currentIdx = getCurrentChunkIndex()
+        val startIndex = (currentIdx + 1).coerceAtMost(activeChunks.size)
+
+        synchronized(pcmBufferLock) {
+            for (i in startIndex until activeChunks.size) {
+                activeChunks[i].pcm = null
+                activeChunks[i].voiceId = null
+                activeChunks[i].speed = null
+            }
+            rebuildPcmBufferFromChunks()
+        }
+
+        synthesisJob?.cancel()
+        if (startIndex < activeChunks.size) {
+            isSynthesisComplete = false
+            startSynthesisWorker(startIndex, engine)
+        }
+        updateUI()
+    }
+
+    private fun getCurrentChunkIndex(): Int {
+        val pos = currentSamplePosition
+        for (i in activeChunks.indices) {
+            val chunk = activeChunks[i]
+            if (pos in chunk.startSample until chunk.endSample) {
+                return i
+            }
+        }
+        return activeChunks.indexOfLast { it.pcm != null }.takeIf { it >= 0 } ?: 0
+    }
+
+    private fun rebuildPcmBufferFromChunks() {
+        var total = 0
+        for (chunk in activeChunks) {
+            chunk.startSample = total
+            val size = chunk.pcm?.size ?: 0
+            chunk.endSample = total + size
+            total += size
+        }
+
+        if (total == 0) {
+            fullPcmBuffer = null
+            return
+        }
+
+        val merged = ShortArray(total)
+        var offset = 0
+        for (chunk in activeChunks) {
+            val pcm = chunk.pcm ?: continue
+            System.arraycopy(pcm, 0, merged, offset, pcm.size)
+            offset += pcm.size
+        }
+        fullPcmBuffer = merged
+    }
+
+    /**
+     * Main Center Action Button: Pure Play / Pause Toggle.
+     * Starts synthesis automatically when active playback is requested.
+     */
+    private fun onMainPlayPauseClicked() {
         when (playbackState) {
-            PlaybackState.IDLE -> {
-                startSynthesisAndPlayback()
-            }
-            PlaybackState.SYNTHESIZING -> {
-                synthesisJob?.cancel()
-                synthesisJob = null
-                playbackJob?.cancel()
-                audioTrack?.stop()
-                audioTrack?.flush()
-                playbackState = PlaybackState.IDLE
-                updatePlayButtonUI()
-                setStatus("Synthesis stopped")
-            }
             PlaybackState.PLAYING -> {
                 playbackState = PlaybackState.PAUSED
                 audioTrack?.pause()
-                updatePlayButtonUI()
+                updateUI()
                 setStatus("Paused")
             }
             PlaybackState.PAUSED -> {
                 playbackState = PlaybackState.PLAYING
-                audioTrack?.play()
-                updatePlayButtonUI()
+                updateUI()
                 setStatus("Playing\u2026")
+
+                val engine = tts
+                if (engine != null && !isSynthesisComplete && !isSynthesizingActive) {
+                    val currentIdx = getCurrentChunkIndex()
+                    val firstUnfinished = activeChunks.indexOfFirst { it.pcm == null }
+                    val startIdx = if (firstUnfinished != -1) firstUnfinished else currentIdx
+                    startSynthesisWorker(startIdx, engine)
+                }
+                startPlaybackLoop()
+            }
+            PlaybackState.IDLE -> {
+                val text = binding.inputText.text?.toString()?.trim()
+                if (text.isNullOrEmpty()) {
+                    setStatus("Please enter some text.")
+                    return
+                }
+
+                val engine = tts ?: run {
+                    setStatus("Engine not ready yet.")
+                    return
+                }
+
+                prefs.edit().putString(PREF_VOICE, selectedVoiceId).apply()
+
+                if (text == cachedText && fullPcmBuffer != null && isSynthesisComplete) {
+                    if (currentSamplePosition >= (fullPcmBuffer?.size ?: 0)) {
+                        currentSamplePosition = 0
+                    }
+                    playbackState = PlaybackState.PLAYING
+                    updateUI()
+                    startPlaybackLoop()
+                    return
+                }
+
+                synthesisJob?.cancel()
+                playbackJob?.cancel()
+                cachedText = text
+                activeChunks = createTextChunks(text)
+                fullPcmBuffer = null
+                currentSamplePosition = 0
+                isSynthesisComplete = false
+                lastHighlightedChunkIndex = -1
+
+                playbackState = PlaybackState.PLAYING
+                updateUI()
+                setStatus("Synthesizing\u2026")
+
+                startSynthesisWorker(0, engine)
             }
         }
     }
 
-    private fun startSynthesisAndPlayback() {
-        val text = binding.inputText.text?.toString()?.trim()
-        if (text.isNullOrEmpty()) {
-            setStatus("Please enter some text.")
-            return
-        }
-
-        val engine = tts ?: run {
-            setStatus("Engine not ready yet.")
-            return
-        }
-
-        val voiceId = selectedVoiceId
-        prefs.edit().putString(PREF_VOICE, voiceId).apply()
-
-        // If audio is already synthesized and cached, simply play it
-        if (text == cachedText && voiceId == cachedVoiceId && currentSpeed == cachedSpeed && fullPcmBuffer != null && isSynthesisComplete) {
-            val buffer = fullPcmBuffer!!
-            if (currentSamplePosition >= buffer.size) {
-                currentSamplePosition = 0
+    /**
+     * Dedicated bottom-right circular button: Manual synthesis start/stop/pause.
+     */
+    private fun onSynthesisControlClicked() {
+        if (isSynthesizingActive) {
+            // Stop/pause active background synthesis
+            synthesisJob?.cancel()
+            synthesisJob = null
+            updateUI()
+            if (playbackState == PlaybackState.PLAYING) {
+                setStatus("Playing\u2026 (Synthesis paused)")
+            } else {
+                setStatus("Synthesis paused")
             }
-            startPlaybackLoop()
-            return
+        } else {
+            // Start or resume background synthesis
+            val text = binding.inputText.text?.toString()?.trim()
+            if (text.isNullOrEmpty()) {
+                setStatus("Please enter some text.")
+                return
+            }
+
+            val engine = tts ?: run {
+                setStatus("Engine not ready yet.")
+                return
+            }
+
+            if (text != cachedText || activeChunks.isEmpty()) {
+                cachedText = text
+                activeChunks = createTextChunks(text)
+                fullPcmBuffer = null
+                currentSamplePosition = 0
+                isSynthesisComplete = false
+            }
+
+            val nextUnfinished = activeChunks.indexOfFirst { it.pcm == null }.takeIf { it >= 0 } ?: 0
+            if (nextUnfinished < activeChunks.size) {
+                isSynthesisComplete = false
+                startSynthesisWorker(nextUnfinished, engine)
+                updateUI()
+                if (playbackState != PlaybackState.PLAYING) {
+                    setStatus("Synthesizing\u2026 ($nextUnfinished/${activeChunks.size})")
+                }
+            }
         }
+    }
 
-        synthesisJob?.cancel()
-        playbackJob?.cancel()
-        fullPcmBuffer = null
-        currentSamplePosition = 0
-        isSynthesisComplete = false
-
-        playbackState = PlaybackState.SYNTHESIZING
-        updatePlayButtonUI()
-
+    private fun startSynthesisWorker(startIndex: Int, engine: KokoroTTS) {
+        val totalChunks = activeChunks.size
         synthesisJob = viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
             try {
-                val sentences = splitSentences(text)
-                val totalSentences = sentences.size
-
-                withContext(Dispatchers.Main) {
-                    setStatus("Synthesizing\u2026 (0/$totalSentences)")
-                }
-
-                for ((index, sentence) in sentences.withIndex()) {
+                for (index in startIndex until totalChunks) {
                     if (!isActive) return@launch
+                    val chunk = activeChunks[index]
 
-                    val chunkPcm = engine.synthesize(sentence, voiceId, currentSpeed)
+                    val chunkPcm = engine.synthesize(chunk.text, selectedVoiceId, currentSpeed)
                     if (!isActive) return@launch
 
                     synchronized(pcmBufferLock) {
-                        val old = fullPcmBuffer
-                        if (old == null) {
-                            fullPcmBuffer = chunkPcm
-                        } else {
-                            val merged = ShortArray(old.size + chunkPcm.size)
-                            System.arraycopy(old, 0, merged, 0, old.size)
-                            System.arraycopy(chunkPcm, 0, merged, old.size, chunkPcm.size)
-                            fullPcmBuffer = merged
-                        }
+                        chunk.pcm = chunkPcm
+                        chunk.voiceId = selectedVoiceId
+                        chunk.speed = currentSpeed
+                        rebuildPcmBufferFromChunks()
                     }
 
-                    // Start streaming audio playback immediately after the first chunk is synthesized
-                    if (index == 0) {
+                    // On chunk 0 completion, start playback loop if user requested playback
+                    if (index == 0 && playbackState == PlaybackState.PLAYING) {
                         withContext(Dispatchers.Main) {
-                            if (playbackState == PlaybackState.SYNTHESIZING) {
-                                startPlaybackLoop()
-                            }
+                            startPlaybackLoop()
                         }
                     }
 
                     withContext(Dispatchers.Main) {
+                        updateUI()
                         if (playbackState == PlaybackState.PLAYING) {
-                            if (index + 1 == totalSentences) {
+                            if (index + 1 == totalChunks) {
                                 setStatus("Playing\u2026")
                             } else {
-                                setStatus("Playing\u2026 (${index + 1}/$totalSentences)")
+                                setStatus("Playing\u2026 (${index + 1}/$totalChunks)")
                             }
-                        } else if (playbackState == PlaybackState.SYNTHESIZING) {
-                            setStatus("Synthesizing\u2026 (${index + 1}/$totalSentences)")
+                        } else {
+                            setStatus("Synthesizing\u2026 (${index + 1}/$totalChunks)")
                         }
                     }
                 }
 
                 isSynthesisComplete = true
-                cachedText = text
-                cachedVoiceId = voiceId
-                cachedSpeed = currentSpeed
-
                 withContext(Dispatchers.Main) {
+                    updateUI()
                     if (playbackState == PlaybackState.PLAYING) {
                         setStatus("Playing\u2026")
+                    } else if (playbackState == PlaybackState.IDLE) {
+                        setStatus("Synthesis complete. Ready to play.")
                     }
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
-                    playbackState = PlaybackState.IDLE
-                    updatePlayButtonUI()
-                    setStatus("Error: ${e.message}")
+                    updateUI()
+                    setStatus("Synthesis Error: ${e.message}")
                 }
             }
         }
@@ -379,9 +503,6 @@ class TtsFragment : Fragment() {
     private fun startPlaybackLoop() {
         playbackJob?.cancel()
         ensureAudioTrack()
-
-        playbackState = PlaybackState.PLAYING
-        updatePlayButtonUI()
 
         playbackJob = viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
             audioTrack?.play()
@@ -413,13 +534,14 @@ class TtsFragment : Fragment() {
                     withContext(Dispatchers.Main) {
                         playbackState = PlaybackState.PAUSED
                         currentSamplePosition = 0
-                        updatePlayButtonUI()
+                        clearTextHighlight()
+                        updateUI()
                         updateProgressDisplay(0, bufferSize)
                         setStatus("Done")
                     }
                     break
                 } else {
-                    // Waiting for the next chunk from background synthesizer
+                    // Waiting for next synthesized chunk
                     delay(30)
                 }
             }
@@ -469,53 +591,37 @@ class TtsFragment : Fragment() {
         }
     }
 
-    private fun updatePlayButtonUI() {
+    private fun updateUI() {
         val b = _binding ?: return
-        val isSynthesizing = (playbackState == PlaybackState.SYNTHESIZING)
+        val isInputLocked = (playbackState == PlaybackState.PLAYING)
 
-        // Input and Clear button state
-        b.inputText.isEnabled = !isSynthesizing
-        b.btnClearText.isEnabled = !isSynthesizing
-        b.btnClearText.visibility = if (!isSynthesizing && !b.inputText.text.isNullOrEmpty()) View.VISIBLE else View.GONE
+        // Lock/unlock input editing & clear button while actively playing
+        b.inputText.isFocusable = !isInputLocked
+        b.inputText.isFocusableInTouchMode = !isInputLocked
+        b.inputText.isCursorVisible = !isInputLocked
 
-        // Scrub bar and time labels
-        b.audioSeekBar.isEnabled = !isSynthesizing
-        b.audioSeekBar.alpha = if (isSynthesizing) 0.35f else 1.0f
-        b.timeText.alpha = if (isSynthesizing) 0.35f else 1.0f
+        b.btnClearText.isEnabled = !isInputLocked
+        b.btnClearText.visibility = if (!isInputLocked && !b.inputText.text.isNullOrEmpty()) View.VISIBLE else View.GONE
 
-        // Controls and adjustments
-        b.btnReplay5.isEnabled = !isSynthesizing
-        b.btnForward5.isEnabled = !isSynthesizing
-        b.btnSpeedDown.isEnabled = !isSynthesizing
-        b.btnSpeedUp.isEnabled = !isSynthesizing
-
-        // Voice chips
-        for (i in 0 until b.voiceChipGroup.childCount) {
-            b.voiceChipGroup.getChildAt(i).isEnabled = !isSynthesizing
-        }
-
-        // Action button text and icon
+        // Main Center Play / Pause button
         when (playbackState) {
-            PlaybackState.IDLE -> {
-                b.btnPlayPause.text = "Synthesize"
-                b.btnPlayPause.setIconResource(R.drawable.ic_synthesize)
-                b.btnPlayPause.isEnabled = true
-            }
-            PlaybackState.SYNTHESIZING -> {
-                b.btnPlayPause.text = "Stop"
-                b.btnPlayPause.setIconResource(R.drawable.ic_stop)
-                b.btnPlayPause.isEnabled = true
-            }
             PlaybackState.PLAYING -> {
                 b.btnPlayPause.text = "Pause"
                 b.btnPlayPause.setIconResource(R.drawable.ic_pause)
-                b.btnPlayPause.isEnabled = true
             }
-            PlaybackState.PAUSED -> {
+            PlaybackState.PAUSED, PlaybackState.IDLE -> {
                 b.btnPlayPause.text = "Play"
                 b.btnPlayPause.setIconResource(R.drawable.ic_play)
-                b.btnPlayPause.isEnabled = true
             }
+        }
+
+        // Dedicated bottom-right circular synthesis button & tooltip
+        if (isSynthesizingActive) {
+            b.btnSynthesisControl.setIconResource(R.drawable.ic_stop)
+            TooltipCompat.setTooltipText(b.btnSynthesisControl, "Pause / Stop Synthesis")
+        } else {
+            b.btnSynthesisControl.setIconResource(R.drawable.ic_synthesize)
+            TooltipCompat.setTooltipText(b.btnSynthesisControl, "Synthesize / Resume Synthesis")
         }
     }
 
@@ -525,9 +631,65 @@ class TtsFragment : Fragment() {
             val progress = ((currentSample.toDouble() / totalSamples) * b.audioSeekBar.max).toInt()
             b.audioSeekBar.progress = progress
             b.timeText.text = "${formatTime(currentSample)} / ${formatTime(totalSamples)}"
+            highlightSpokenText(currentSample)
         } else {
             b.audioSeekBar.progress = 0
             b.timeText.text = "00:00 / 00:00"
+            clearTextHighlight()
+        }
+    }
+
+    /**
+     * Highlights the sentence chunk currently being spoken and auto-scrolls
+     * the text input box so the user always sees what is being voiced.
+     */
+    private fun highlightSpokenText(samplePos: Int) {
+        val b = _binding ?: return
+        val chunkIdx = activeChunks.indexOfFirst { samplePos in it.startSample until it.endSample }
+        if (chunkIdx == -1 || chunkIdx == lastHighlightedChunkIndex) return
+
+        lastHighlightedChunkIndex = chunkIdx
+        val chunk = activeChunks[chunkIdx]
+        val editable = b.inputText.text ?: return
+
+        val highlightColor = ContextCompat.getColor(requireContext(), R.color.highlight_text_bg)
+        val start = chunk.startCharIndex.coerceIn(0, editable.length)
+        val end = chunk.endCharIndex.coerceIn(0, editable.length)
+
+        val oldSpans = editable.getSpans(0, editable.length, BackgroundColorSpan::class.java)
+        for (span in oldSpans) {
+            editable.removeSpan(span)
+        }
+
+        if (start < end) {
+            editable.setSpan(
+                BackgroundColorSpan(highlightColor),
+                start,
+                end,
+                Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+
+            // Auto-scroll input view if the highlighted line is out of visible bounds
+            val layout = b.inputText.layout
+            if (layout != null && start < editable.length) {
+                val line = layout.getLineForOffset(start)
+                val lineTop = layout.getLineTop(line)
+                val scrollY = b.inputText.scrollY
+                val visibleHeight = b.inputText.height - b.inputText.paddingTop - b.inputText.paddingBottom
+                if (lineTop < scrollY || lineTop > scrollY + visibleHeight - 60) {
+                    b.inputText.scrollTo(0, maxOf(0, lineTop - 40))
+                }
+            }
+        }
+    }
+
+    private fun clearTextHighlight() {
+        val b = _binding ?: return
+        lastHighlightedChunkIndex = -1
+        val editable = b.inputText.text ?: return
+        val oldSpans = editable.getSpans(0, editable.length, BackgroundColorSpan::class.java)
+        for (span in oldSpans) {
+            editable.removeSpan(span)
         }
     }
 

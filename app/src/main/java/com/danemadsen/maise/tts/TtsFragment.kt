@@ -97,8 +97,12 @@ class TtsFragment : Fragment() {
         // Initialize Android System Media Session & Notification Helper
         setupMediaSession()
 
-        // Initialize Voice Note Exporter
-        exportManager = VoiceNoteExportManager(requireContext().applicationContext, viewLifecycleOwner.lifecycleScope)
+        // Initialize persistent VoiceNoteExportManager singleton
+        val manager = VoiceNoteExportManager.getInstance(requireContext())
+        exportManager = manager
+        if (manager.isExporting) {
+            attachExportListeners(manager)
+        }
 
         // Request notification permission on Android 13+ if needed
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -111,8 +115,13 @@ class TtsFragment : Fragment() {
         setStatus("Loading models\u2026")
         viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
             try {
-                tts = KokoroTTS(requireContext().applicationContext)
-                withContext(Dispatchers.Main) { setStatus("Ready") }
+                val engine = KokoroHolder.getInstance(requireContext().applicationContext)
+                tts = engine
+                withContext(Dispatchers.Main) {
+                    if (playbackState == PlaybackState.IDLE && exportManager?.isExporting != true) {
+                        setStatus("Ready")
+                    }
+                }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) { setStatus("Error loading models: ${e.message}") }
             }
@@ -277,6 +286,7 @@ class TtsFragment : Fragment() {
                 if (selectedVoiceId != voice.id) {
                     selectedVoiceId = voice.id
                     prefs.edit().putString(PREF_VOICE, voice.id).apply()
+                    tts?.prewarmVoice(voice.id)
                     onMidStreamParameterChanged()
                 }
             }
@@ -511,34 +521,8 @@ class TtsFragment : Fragment() {
      * Independent parallel export feature:
      * Synthesizes the full audio note in background while allowing live playback.
      */
-    private fun onExportButtonClicked() {
-        val manager = exportManager ?: return
-
-        if (manager.isExporting) {
-            manager.cancelExport()
-            updateUI()
-            Toast.makeText(requireContext(), "Export cancelled", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        val text = binding.inputText.text?.toString()?.trim()
-        if (text.isNullOrEmpty()) {
-            Toast.makeText(requireContext(), "Please enter text to export", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        val engine = tts ?: run {
-            Toast.makeText(requireContext(), "Engine not ready yet", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        updateUI()
-
-        manager.startExport(
-            text = text,
-            voiceId = selectedVoiceId,
-            speed = currentSpeed,
-            ttsEngine = engine,
+    private fun attachExportListeners(manager: VoiceNoteExportManager) {
+        manager.setListeners(
             onProgress = { _, _, percent ->
                 _binding?.let { b ->
                     b.btnExport.text = "($percent%)"
@@ -562,7 +546,7 @@ class TtsFragment : Fragment() {
                     TooltipCompat.setTooltipText(b.btnExport, "Export Voice Note")
                 }
                 updateUI()
-                val root = _binding?.root ?: return@startExport
+                val root = _binding?.root ?: return@setListeners
                 Snackbar.make(root, "Exported: ${note.title}", Snackbar.LENGTH_LONG)
                     .setAction("View") {
                         val pager = activity?.findViewById<ViewPager2>(R.id.viewPager)
@@ -595,6 +579,42 @@ class TtsFragment : Fragment() {
                 }
                 updateUI()
             }
+        )
+    }
+
+    private fun onExportButtonClicked() {
+        val manager = exportManager ?: return
+
+        if (manager.isExporting) {
+            manager.cancelExport()
+            updateUI()
+            Toast.makeText(requireContext(), "Export cancelled", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val text = binding.inputText.text?.toString()?.trim()
+        if (text.isNullOrEmpty()) {
+            Toast.makeText(requireContext(), "Please enter text to export", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val engine = tts ?: run {
+            Toast.makeText(requireContext(), "Engine not ready yet", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        attachExportListeners(manager)
+        updateUI()
+
+        manager.startExport(
+            text = text,
+            voiceId = selectedVoiceId,
+            speed = currentSpeed,
+            ttsEngine = engine,
+            onProgress = { _, _, _ -> },
+            onComplete = { _ -> },
+            onError = { _ -> },
+            onCancelled = { }
         )
         updateUI()
     }
@@ -894,7 +914,7 @@ class TtsFragment : Fragment() {
 
     override fun onDestroyView() {
         super.onDestroyView()
-        exportManager?.cancelExport()
+        exportManager?.clearListeners()
         exportManager = null
         synthesisJob?.cancel()
         synthesisJob = null
@@ -913,11 +933,6 @@ class TtsFragment : Fragment() {
             // Safe ignore
         }
         mediaSessionHelper = null
-        try {
-            tts?.close()
-        } catch (e: Exception) {
-            // Safe ignore
-        }
         tts = null
         _binding = null
     }

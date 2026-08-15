@@ -37,6 +37,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.viewPager.adapter = MainPagerAdapter(this)
+        binding.viewPager.offscreenPageLimit = 3
 
         TabLayoutMediator(binding.tabLayout, binding.viewPager) { tab, position ->
             tab.text = when (position) {

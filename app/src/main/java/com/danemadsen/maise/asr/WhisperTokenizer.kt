@@ -15,15 +15,7 @@ const val WHISPER_TOKEN_NOTIMESTAMPS  = 50362  // <|notimestamps|>
 
 /**
  * Whisper tokenizer for decoding token IDs to text.
- *
- * Loads vocab.json from the "whisper" asset pack. The file maps token string → token ID.
- * Uses the GPT-2 byte-level BPE unicode→byte mapping for decoding.
- *
- * Only decoding (token IDs → text) is implemented, since encoding is not needed
- * for the ASR inference pipeline (encoder input is mel spectrogram, not tokens).
- *
- * Required assets (place in whisper/src/main/assets/):
- *   - vocab.json  (from https://huggingface.co/distil-whisper/distil-small.en)
+ * Uses a static shared reverse vocab cache so the 50k-token JSON is parsed only once.
  */
 class WhisperTokenizer(context: Context) {
 
@@ -31,11 +23,56 @@ class WhisperTokenizer(context: Context) {
     private val idToToken: Map<Int, String>
 
     // GPT-2 byte-level BPE reverse map: unicode char in token strings → raw byte
-    private val unicodeToByte: Map<Char, Byte> = buildUnicodeToByte()
+    private val unicodeToByte: Map<Char, Byte> = UNICODE_TO_BYTE
+
+    companion object {
+        @Volatile
+        private var cachedVocab: Map<Int, String>? = null
+        private val vocabLock = Any()
+
+        val UNICODE_TO_BYTE: Map<Char, Byte> by lazy { buildUnicodeToByte() }
+
+        /**
+         * Build the inverse of GPT-2's bytes_to_unicode() mapping.
+         * Maps each unicode character found in BPE token strings back to its raw byte value.
+         */
+        fun buildUnicodeToByte(): Map<Char, Byte> {
+            val bs = mutableListOf<Int>()
+            for (b in 33..126)  bs.add(b)   // '!' to '~'
+            for (b in 161..172) bs.add(b)   // '¡' to '¬'
+            for (b in 174..255) bs.add(b)   // '®' to 'ÿ'
+
+            val cs = bs.toMutableList()
+            var n = 0
+            for (b in 0..255) {
+                if (b !in bs) {
+                    bs.add(b)
+                    cs.add(256 + n)
+                    n++
+                }
+            }
+
+            val result = HashMap<Char, Byte>(256)
+            for (i in bs.indices) {
+                result[cs[i].toChar()] = bs[i].toByte()
+            }
+            return result
+        }
+    }
 
     init {
-        idToToken = loadVocab(context)
+        idToToken = getOrLoadVocab(context)
         Log.i(TAG, "Loaded ${idToToken.size} tokens")
+    }
+
+    private fun getOrLoadVocab(context: Context): Map<Int, String> {
+        cachedVocab?.let { return it }
+        synchronized(vocabLock) {
+            cachedVocab?.let { return it }
+            val loaded = loadVocab(context)
+            cachedVocab = loaded
+            return loaded
+        }
     }
 
     /**
@@ -45,12 +82,11 @@ class WhisperTokenizer(context: Context) {
     fun decode(tokenIds: List<Int>): String {
         val bytes = mutableListOf<Byte>()
         for (id in tokenIds) {
-            if (id >= WHISPER_TOKEN_EOT) continue  // skip special tokens
+            if (id >= WHISPER_TOKEN_EOT) continue
             val tokenStr = idToToken[id] ?: continue
             for (ch in tokenStr) {
                 val b = unicodeToByte[ch]
                 if (b != null) bytes.add(b) else {
-                    // Fallback: encode char as UTF-8 bytes
                     ch.toString().toByteArray(Charsets.UTF_8).forEach { bytes.add(it) }
                 }
             }
@@ -68,40 +104,5 @@ class WhisperTokenizer(context: Context) {
             map[obj.getInt(token)] = token
         }
         return map
-    }
-
-    companion object {
-        /**
-         * Build the inverse of GPT-2's bytes_to_unicode() mapping.
-         * Maps each unicode character found in BPE token strings back to its raw byte value.
-         *
-         * GPT-2 maps "printable" bytes to themselves and the rest to codepoints starting at U+0100.
-         * The 188 "natural" bytes: '!' (33) – '~' (126), '¡' (161) – '¬' (172), '®' (174) – 'ÿ' (255).
-         * The 68 "unnatural" bytes (0–32, 127, 128–160, 173) map to U+0100 onward.
-         */
-        fun buildUnicodeToByte(): Map<Char, Byte> {
-            // Build the forward map: byte → unicode char
-            val bs = mutableListOf<Int>()
-            for (b in 33..126)  bs.add(b)   // '!' to '~'
-            for (b in 161..172) bs.add(b)   // '¡' to '¬'
-            for (b in 174..255) bs.add(b)   // '®' to 'ÿ'
-
-            val cs = bs.toMutableList()     // these bytes map to the same codepoint
-            var n = 0
-            for (b in 0..255) {
-                if (b !in bs) {
-                    bs.add(b)
-                    cs.add(256 + n)         // unnatural bytes → U+0100 onward
-                    n++
-                }
-            }
-
-            // Invert: unicode char → byte
-            val result = HashMap<Char, Byte>(256)
-            for (i in bs.indices) {
-                result[cs[i].toChar()] = bs[i].toByte()
-            }
-            return result
-        }
     }
 }

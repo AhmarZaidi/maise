@@ -13,6 +13,14 @@ class ExportsAdapter(
     private val onNoteClicked: (ExportedVoiceNote) -> Unit
 ) : RecyclerView.Adapter<ExportsAdapter.ViewHolder>() {
 
+    companion object {
+        private val dateFormatThreadLocal = object : ThreadLocal<SimpleDateFormat>() {
+            override fun initialValue(): SimpleDateFormat {
+                return SimpleDateFormat("MMM d, yyyy • h:mm a", Locale.getDefault())
+            }
+        }
+    }
+
     fun updateData(newNotes: List<ExportedVoiceNote>) {
         notes = newNotes
         notifyDataSetChanged()
@@ -33,7 +41,7 @@ class ExportsAdapter(
         fun bind(note: ExportedVoiceNote) {
             binding.noteTitle.text = note.title
 
-            val sdf = SimpleDateFormat("MMM d, yyyy • h:mm a", Locale.getDefault())
+            val sdf = dateFormatThreadLocal.get() ?: SimpleDateFormat("MMM d, yyyy • h:mm a", Locale.getDefault())
             val dateStr = sdf.format(Date(note.createdAt))
             binding.noteSubtitle.text = "${note.voiceName} • $dateStr"
 

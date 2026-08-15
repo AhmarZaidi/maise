@@ -4,6 +4,7 @@ import android.content.Context
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.isActive
@@ -11,20 +12,60 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 
-class VoiceNoteExportManager(
-    private val context: Context,
-    private val scope: CoroutineScope
-) {
+class VoiceNoteExportManager private constructor(private val context: Context) {
 
+    companion object {
+        @Volatile
+        private var instance: VoiceNoteExportManager? = null
+
+        fun getInstance(context: Context): VoiceNoteExportManager {
+            return instance ?: synchronized(this) {
+                instance ?: VoiceNoteExportManager(context.applicationContext).also { instance = it }
+            }
+        }
+    }
+
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val repository = VoiceNoteRepository(context)
     private var exportJob: Job? = null
+
     @Volatile
     private var isCurrentlyExporting: Boolean = false
 
+    @Volatile
+    var currentProgressPercent: Int = 0
+        private set
+
     val isExporting: Boolean
         get() = isCurrentlyExporting && (exportJob?.isActive == true)
+
+    // Callbacks listeners
+    private var onProgressListener: ((current: Int, total: Int, percent: Int) -> Unit)? = null
+    private var onCompleteListener: ((note: ExportedVoiceNote) -> Unit)? = null
+    private var onErrorListener: ((error: String) -> Unit)? = null
+    private var onCancelledListener: (() -> Unit)? = null
+
+    fun setListeners(
+        onProgress: ((current: Int, total: Int, percent: Int) -> Unit)? = null,
+        onComplete: ((note: ExportedVoiceNote) -> Unit)? = null,
+        onError: ((error: String) -> Unit)? = null,
+        onCancelled: (() -> Unit)? = null
+    ) {
+        this.onProgressListener = onProgress
+        this.onCompleteListener = onComplete
+        this.onErrorListener = onError
+        this.onCancelledListener = onCancelled
+    }
+
+    fun clearListeners() {
+        this.onProgressListener = null
+        this.onCompleteListener = null
+        this.onErrorListener = null
+        this.onCancelledListener = null
+    }
 
     fun startExport(
         text: String,
@@ -37,6 +78,7 @@ class VoiceNoteExportManager(
         onCancelled: () -> Unit
     ) {
         cancelExport()
+        setListeners(onProgress, onComplete, onError, onCancelled)
 
         val chunks = createTextChunks(text)
         if (chunks.isEmpty()) {
@@ -50,11 +92,12 @@ class VoiceNoteExportManager(
         val audioFileName = "export_$noteId.wav"
 
         isCurrentlyExporting = true
+        currentProgressPercent = 0
 
         // Immediately notify UI of 0% progress on tap
         onProgress(0, chunks.size, 0)
 
-        exportJob = scope.launch(Dispatchers.IO) {
+        exportJob = appScope.launch(Dispatchers.IO) {
             try {
                 val totalChunks = chunks.size
 
@@ -68,14 +111,12 @@ class VoiceNoteExportManager(
                 val pcmResults = arrayOfNulls<ShortArray>(totalChunks)
                 val completedCount = AtomicInteger(0)
 
-                // Channel queue for chunk tasks
                 val taskChannel = Channel<Int>(totalChunks)
                 for (i in 0 until totalChunks) {
                     taskChannel.send(i)
                 }
                 taskChannel.close()
 
-                // Spawn 2 parallel worker coroutines
                 val workerCount = minOf(2, totalChunks)
                 val workers = (0 until workerCount).map { workerId ->
                     async(Dispatchers.Default) {
@@ -89,22 +130,22 @@ class VoiceNoteExportManager(
                             pcmResults[chunkIdx] = pcm
                             val done = completedCount.incrementAndGet()
                             val percent = (done * 100) / totalChunks
+                            currentProgressPercent = percent
 
                             withContext(Dispatchers.Main) {
                                 if (isCurrentlyExporting) {
-                                    onProgress(done, totalChunks, percent)
+                                    onProgressListener?.invoke(done, totalChunks, percent)
                                 }
                             }
                         }
                     }
                 }
 
-                // Await all workers
                 workers.forEach { it.await() }
 
                 if (!isActive || !isCurrentlyExporting || pcmResults.any { it == null }) {
                     isCurrentlyExporting = false
-                    withContext(Dispatchers.Main) { onCancelled() }
+                    withContext(Dispatchers.Main) { onCancelledListener?.invoke() }
                     return@launch
                 }
 
@@ -157,16 +198,15 @@ class VoiceNoteExportManager(
 
                 repository.saveNote(note)
 
-                // Clear exporting state before notifying caller on Main thread
                 isCurrentlyExporting = false
 
                 withContext(Dispatchers.Main) {
-                    onComplete(note)
+                    onCompleteListener?.invoke(note)
                 }
             } catch (e: Exception) {
                 isCurrentlyExporting = false
                 withContext(Dispatchers.Main) {
-                    onError(e.message ?: "Unknown export error")
+                    onErrorListener?.invoke(e.message ?: "Unknown export error")
                 }
             }
         }
@@ -174,6 +214,7 @@ class VoiceNoteExportManager(
 
     fun cancelExport() {
         isCurrentlyExporting = false
+        currentProgressPercent = 0
         exportJob?.cancel()
         exportJob = null
     }

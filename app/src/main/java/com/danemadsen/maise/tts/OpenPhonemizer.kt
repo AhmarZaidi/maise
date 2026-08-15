@@ -26,6 +26,12 @@ class OpenPhonemizer(context: Context, private val env: OrtEnvironment) {
     @Volatile
     private var isClosed = false
 
+    companion object {
+        @Volatile
+        private var cachedDictionary: Map<String, String>? = null
+        private val lock = Any()
+    }
+
     init {
         val modelFile = copyAssetToFile(context, "open-phonemizer.onnx")
         val numCores = Runtime.getRuntime().availableProcessors()
@@ -37,7 +43,17 @@ class OpenPhonemizer(context: Context, private val env: OrtEnvironment) {
             setCPUArenaAllocator(true)
         }
         session = env.createSession(modelFile.absolutePath, opts)
-        dictionary = loadDictionary(context)
+        dictionary = getOrLoadDictionary(context)
+    }
+
+    private fun getOrLoadDictionary(context: Context): Map<String, String> {
+        cachedDictionary?.let { return it }
+        synchronized(lock) {
+            cachedDictionary?.let { return it }
+            val loaded = loadDictionary(context)
+            cachedDictionary = loaded
+            return loaded
+        }
     }
 
     private fun loadDictionary(context: Context): Map<String, String> {

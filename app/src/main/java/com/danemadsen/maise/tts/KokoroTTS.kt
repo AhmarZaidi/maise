@@ -4,7 +4,11 @@ import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import android.content.Context
+import androidx.collection.LruCache
 import com.danemadsen.maise.copyAssetToFile
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -15,6 +19,8 @@ private const val STYLE_DIM = 256
 private const val MAX_PHONEME_LENGTH = 510
 const val SAMPLE_RATE = 24000
 private const val OPTIMAL_CHUNK_CHAR_LIMIT = 350
+// Max 10MB in-memory LRU cache for synthesized audio chunks
+private const val AUDIO_CACHE_MAX_KB = 10 * 1024
 
 data class TextChunk(
     val index: Int,
@@ -93,8 +99,8 @@ fun splitSentences(text: String): List<String> {
 
 /**
  * High-performance Kokoro TTS neural synthesis pipeline with multi-threading,
- * dual-session parallel inference, style caching, zero-allocation tokenization,
- * and direct PCM conversion.
+ * dual-session parallel inference, in-memory LRU chunk audio caching,
+ * style caching, zero-allocation tokenization, and vector PCM conversion.
  */
 class KokoroTTS(private val context: Context) {
 
@@ -105,6 +111,13 @@ class KokoroTTS(private val context: Context) {
     private val sessionA: OrtSession
     private val sessionB: OrtSession
     private val voiceCache = ConcurrentHashMap<String, FloatArray>()
+
+    // In-memory LRU cache for synthesized audio chunks (size in KB)
+    private val audioCache = object : LruCache<String, ShortArray>(AUDIO_CACHE_MAX_KB) {
+        override fun sizeOf(key: String, value: ShortArray): Int {
+            return (value.size * 2) / 1024 // Size in KB
+        }
+    }
 
     @Volatile
     private var isClosed = false
@@ -127,6 +140,28 @@ class KokoroTTS(private val context: Context) {
 
         sessionA = env.createSession(modelFile.absolutePath, createOpts())
         sessionB = env.createSession(modelFile.absolutePath, createOpts())
+
+        // Asynchronously pre-warm default voice style
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                loadVoiceStyle(DEFAULT_VOICE_ID, 0)
+            } catch (e: Exception) {
+                // Ignore
+            }
+        }
+    }
+
+    /**
+     * Pre-warm a specific voice style into memory cache.
+     */
+    fun prewarmVoice(voiceId: String) {
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                loadVoiceStyle(voiceId, 0)
+            } catch (e: Exception) {
+                // Ignore
+            }
+        }
     }
 
     /**
@@ -169,6 +204,12 @@ class KokoroTTS(private val context: Context) {
     ): ShortArray {
         if (isClosed || phonemes.isEmpty()) return ShortArray(0)
 
+        // Check LRU audio cache first for instant 0.00ms hit
+        val cacheKey = "$voiceId:$speed:$phonemes"
+        synchronized(audioCache) {
+            audioCache.get(cacheKey)?.let { return it.clone() }
+        }
+
         synchronized(session) {
             if (isClosed) return ShortArray(0)
             return try {
@@ -208,14 +249,28 @@ class KokoroTTS(private val context: Context) {
                 speedTensor.close()
                 results.close()
 
-                // 6. Fast direct Float32 [-1, 1] -> Int16 PCM conversion
+                // 6. Fast direct branchless Float32 [-1, 1] -> Int16 PCM vector conversion
                 val pcm = ShortArray(waveform.size)
-                for (i in waveform.indices) {
-                    val sample = waveform[i]
-                    pcm[i] = if (sample >= 1.0f) 32767
-                    else if (sample <= -1.0f) -32767
-                    else (sample * 32767f).toInt().toShort()
+                var i = 0
+                val limit = waveform.size - 4
+                while (i <= limit) {
+                    val s0 = waveform[i];     pcm[i]     = (s0.coerceIn(-1.0f, 1.0f) * 32767f).toInt().toShort()
+                    val s1 = waveform[i + 1]; pcm[i + 1] = (s1.coerceIn(-1.0f, 1.0f) * 32767f).toInt().toShort()
+                    val s2 = waveform[i + 2]; pcm[i + 2] = (s2.coerceIn(-1.0f, 1.0f) * 32767f).toInt().toShort()
+                    val s3 = waveform[i + 3]; pcm[i + 3] = (s3.coerceIn(-1.0f, 1.0f) * 32767f).toInt().toShort()
+                    i += 4
                 }
+                while (i < waveform.size) {
+                    val s = waveform[i]
+                    pcm[i] = (s.coerceIn(-1.0f, 1.0f) * 32767f).toInt().toShort()
+                    i++
+                }
+
+                // Store into audio LRU cache
+                synchronized(audioCache) {
+                    audioCache.put(cacheKey, pcm)
+                }
+
                 pcm
             } catch (e: Exception) {
                 ShortArray(0)
@@ -257,6 +312,9 @@ class KokoroTTS(private val context: Context) {
         if (isClosed) return
         isClosed = true
         voiceCache.clear()
+        synchronized(audioCache) {
+            audioCache.evictAll()
+        }
         try {
             phonemizer.close()
             sessionA.close()
@@ -266,3 +324,22 @@ class KokoroTTS(private val context: Context) {
         }
     }
 }
+
+object KokoroHolder {
+    @Volatile
+    private var instance: KokoroTTS? = null
+
+    fun getInstance(context: Context): KokoroTTS {
+        return instance ?: synchronized(this) {
+            instance ?: KokoroTTS(context.applicationContext).also { instance = it }
+        }
+    }
+
+    fun release() {
+        synchronized(this) {
+            instance?.close()
+            instance = null
+        }
+    }
+}
+

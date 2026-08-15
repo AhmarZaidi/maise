@@ -68,18 +68,18 @@ class WhisperASR(context: Context) {
     private val melFilterbank: Array<FloatArray> = buildMelFilterbank()
 
     init {
-        val cores = Runtime.getRuntime().availableProcessors()
+        val intraThreads = 2
 
         // Encoder: fixed [1, 80, 3000] input — good candidate for NNAPI hardware offload.
         val encoderOpts = OrtSession.SessionOptions().apply {
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            setIntraOpNumThreads(cores)
+            setIntraOpNumThreads(intraThreads)
             try { addNnapi() } catch (_: Exception) { /* NNAPI unavailable, use CPU */ }
         }
         // Decoder: dynamic sequence length — keep on CPU to avoid NNAPI recompilation overhead.
         val decoderOpts = OrtSession.SessionOptions().apply {
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            setIntraOpNumThreads(cores)
+            setIntraOpNumThreads(intraThreads)
         }
 
         val encoderFile = copyAssetToFile(context, "encoder_model_quantized.onnx")
@@ -87,7 +87,7 @@ class WhisperASR(context: Context) {
         encoderSession = env.createSession(encoderFile.absolutePath, encoderOpts)
         decoderSession = env.createSession(decoderFile.absolutePath, decoderOpts)
         tokenizer      = WhisperTokenizer(context)
-        Log.i(TAG, "WhisperASR initialized (cores=$cores)")
+        Log.i(TAG, "WhisperASR initialized (intraThreads=$intraThreads)")
     }
 
     /**

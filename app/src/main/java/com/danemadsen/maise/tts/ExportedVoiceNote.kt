@@ -32,10 +32,10 @@ data class ExportedVoiceNote(
     val text: String,
     val voiceId: String,
     val voiceName: String,
-    val durationMs: Long,
+    var durationMs: Long,
     val createdAt: Long,
     val audioFileName: String,
-    val timings: List<ChunkTiming>
+    var timings: List<ChunkTiming>
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)

@@ -61,5 +61,19 @@ class MainActivity : AppCompatActivity() {
         // Pre-start the ASR service so it is in "started" state before any speech
         // client binds to it. START_STICKY ensures the service restarts if killed.
         startService(Intent(this, MaiseAsrService::class.java))
+
+        handleTabIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        handleTabIntent(intent)
+    }
+
+    private fun handleTabIntent(intent: Intent?) {
+        val targetTab = intent?.getIntExtra("open_tab", -1) ?: -1
+        if (targetTab in 0..3) {
+            binding.viewPager.currentItem = targetTab
+        }
     }
 }

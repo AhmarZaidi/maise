@@ -79,6 +79,11 @@
             android:foregroundServiceType="dataSync" />
 
         <service
+            android:name=".tts.VoiceNoteExportService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <service
             android:name=".asr.MaiseInputMethodService"
             android:exported="true"
             android:label="@string/app_name"

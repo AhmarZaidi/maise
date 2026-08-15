@@ -34,11 +34,9 @@ class OpenPhonemizer(context: Context, private val env: OrtEnvironment) {
 
     init {
         val modelFile = copyAssetToFile(context, "open-phonemizer.onnx")
-        val numCores = Runtime.getRuntime().availableProcessors()
-        val intraThreads = (numCores / 2).coerceIn(2, 4)
         val opts = OrtSession.SessionOptions().apply {
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            setIntraOpNumThreads(intraThreads)
+            setIntraOpNumThreads(1)
             setMemoryPatternOptimization(true)
             setCPUArenaAllocator(true)
         }

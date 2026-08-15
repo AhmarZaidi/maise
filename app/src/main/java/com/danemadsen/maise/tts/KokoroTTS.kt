@@ -126,8 +126,7 @@ class KokoroTTS(private val context: Context) {
         phonemizer = OpenPhonemizer(context, env)
 
         val modelFile = copyAssetToFile(context, "kokoro-quantized.onnx")
-        val numCores = Runtime.getRuntime().availableProcessors()
-        val intraThreads = (numCores / 2).coerceIn(2, 4)
+        val intraThreads = 2
 
         fun createOpts(): OrtSession.SessionOptions {
             return OrtSession.SessionOptions().apply {
@@ -191,16 +190,23 @@ class KokoroTTS(private val context: Context) {
      * Direct phoneme-level synthesis with specific session (0 for sessionA, 1 for sessionB).
      * Enables parallel multi-chunk synthesis for fast exports.
      */
-    fun synthesizePhonemesWorker(workerIndex: Int, phonemes: String, voiceId: String, speed: Float = 1.0f): ShortArray {
+    fun synthesizePhonemesWorker(
+        workerIndex: Int,
+        phonemes: String,
+        voiceId: String,
+        speed: Float = 1.0f,
+        cacheAudio: Boolean = false
+    ): ShortArray {
         val targetSession = if (workerIndex % 2 == 0) sessionA else sessionB
-        return synthesizePhonemesWithSession(targetSession, phonemes, voiceId, speed)
+        return synthesizePhonemesWithSession(targetSession, phonemes, voiceId, speed, cacheAudio)
     }
 
     private fun synthesizePhonemesWithSession(
         session: OrtSession,
         phonemes: String,
         voiceId: String,
-        speed: Float
+        speed: Float,
+        cacheAudio: Boolean = true
     ): ShortArray {
         if (isClosed || phonemes.isEmpty()) return ShortArray(0)
 
@@ -266,9 +272,11 @@ class KokoroTTS(private val context: Context) {
                     i++
                 }
 
-                // Store into audio LRU cache
-                synchronized(audioCache) {
-                    audioCache.put(cacheKey, pcm)
+                // Store into audio LRU cache if requested
+                if (cacheAudio) {
+                    synchronized(audioCache) {
+                        audioCache.put(cacheKey, pcm)
+                    }
                 }
 
                 pcm

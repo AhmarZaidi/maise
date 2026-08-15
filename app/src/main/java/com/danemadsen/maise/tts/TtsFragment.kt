@@ -59,6 +59,7 @@ class TtsFragment : Fragment() {
     private var playbackJob: Job? = null
     private var mediaSessionHelper: TtsMediaSessionHelper? = null
     private var exportManager: VoiceNoteExportManager? = null
+    private var ttsExportListener: ExportProgressListener? = null
 
     private val pcmBufferLock = Any()
     private var activeChunks: List<TextChunk> = emptyList()
@@ -100,9 +101,7 @@ class TtsFragment : Fragment() {
         // Initialize persistent VoiceNoteExportManager singleton
         val manager = VoiceNoteExportManager.getInstance(requireContext())
         exportManager = manager
-        if (manager.isExporting) {
-            attachExportListeners(manager)
-        }
+        attachExportListeners(manager)
 
         // Request notification permission on Android 13+ if needed
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -304,6 +303,7 @@ class TtsFragment : Fragment() {
     override fun onResume() {
         super.onResume()
         updateSpeedDisplay()
+        updateUI()
     }
 
     private fun getSpeedStep(): Float {
@@ -408,6 +408,8 @@ class TtsFragment : Fragment() {
         when (playbackState) {
             PlaybackState.PLAYING -> {
                 playbackState = PlaybackState.PAUSED
+                playbackJob?.cancel()
+                playbackJob = null
                 audioTrack?.pause()
                 updateUI()
                 setStatus("Paused")
@@ -522,68 +524,89 @@ class TtsFragment : Fragment() {
      * Synthesizes the full audio note in background while allowing live playback.
      */
     private fun attachExportListeners(manager: VoiceNoteExportManager) {
-        manager.setListeners(
-            onProgress = { _, _, percent ->
+        ttsExportListener?.let { manager.removeListener(it) }
+
+        val listener = object : ExportProgressListener {
+            override fun onProgress(done: Int, total: Int, percent: Int) {
                 _binding?.let { b ->
+                    val density = b.root.resources.displayMetrics.density
                     b.btnExport.text = "($percent%)"
                     b.btnExport.setIconResource(R.drawable.ic_clear)
-                    b.btnExport.iconPadding = (4 * resources.displayMetrics.density).toInt()
-                    b.btnExport.layoutParams = b.btnExport.layoutParams.apply {
-                        width = ViewGroup.LayoutParams.WRAP_CONTENT
+                    b.btnExport.iconPadding = (4 * density).toInt()
+                    val lp = b.btnExport.layoutParams
+                    if (lp != null && lp.width != ViewGroup.LayoutParams.WRAP_CONTENT) {
+                        lp.width = ViewGroup.LayoutParams.WRAP_CONTENT
+                        b.btnExport.layoutParams = lp
                     }
-                    val padH = (8 * resources.displayMetrics.density).toInt()
+                    val padH = (8 * density).toInt()
                     b.btnExport.setPadding(padH, 0, padH, 0)
                     TooltipCompat.setTooltipText(b.btnExport, "Cancel Export")
                 }
-            },
-            onComplete = { note ->
+            }
+
+            override fun onComplete(note: ExportedVoiceNote) {
                 _binding?.let { b ->
+                    val density = b.root.resources.displayMetrics.density
                     b.btnExport.text = ""
                     b.btnExport.setIconResource(R.drawable.ic_export)
                     b.btnExport.iconPadding = 0
-                    b.btnExport.layoutParams = b.btnExport.layoutParams.apply {
-                        width = (32 * resources.displayMetrics.density).toInt()
+                    val lp = b.btnExport.layoutParams
+                    if (lp != null) {
+                        lp.width = (32 * density).toInt()
+                        b.btnExport.layoutParams = lp
                     }
                     b.btnExport.setPadding(0, 0, 0, 0)
                     TooltipCompat.setTooltipText(b.btnExport, "Export Voice Note")
                 }
                 updateUI()
-                val root = _binding?.root ?: return@setListeners
+                val root = _binding?.root ?: return
                 Snackbar.make(root, "Exported: ${note.title}", Snackbar.LENGTH_LONG)
                     .setAction("View") {
                         val pager = activity?.findViewById<ViewPager2>(R.id.viewPager)
                         pager?.currentItem = 1
                     }
                     .show()
-            },
-            onError = { error ->
+            }
+
+            override fun onError(error: String) {
                 _binding?.let { b ->
+                    val density = b.root.resources.displayMetrics.density
                     b.btnExport.text = ""
                     b.btnExport.setIconResource(R.drawable.ic_export)
                     b.btnExport.iconPadding = 0
-                    b.btnExport.layoutParams = b.btnExport.layoutParams.apply {
-                        width = (32 * resources.displayMetrics.density).toInt()
+                    val lp = b.btnExport.layoutParams
+                    if (lp != null) {
+                        lp.width = (32 * density).toInt()
+                        b.btnExport.layoutParams = lp
                     }
                     b.btnExport.setPadding(0, 0, 0, 0)
                     TooltipCompat.setTooltipText(b.btnExport, "Export Voice Note")
                 }
                 updateUI()
-                Toast.makeText(requireContext(), "Export failed: $error", Toast.LENGTH_LONG).show()
-            },
-            onCancelled = {
+                context?.let { ctx ->
+                    Toast.makeText(ctx, "Export failed: $error", Toast.LENGTH_LONG).show()
+                }
+            }
+
+            override fun onCancelled() {
                 _binding?.let { b ->
+                    val density = b.root.resources.displayMetrics.density
                     b.btnExport.text = ""
                     b.btnExport.setIconResource(R.drawable.ic_export)
                     b.btnExport.iconPadding = 0
-                    b.btnExport.layoutParams = b.btnExport.layoutParams.apply {
-                        width = (32 * resources.displayMetrics.density).toInt()
+                    val lp = b.btnExport.layoutParams
+                    if (lp != null) {
+                        lp.width = (32 * density).toInt()
+                        b.btnExport.layoutParams = lp
                     }
                     b.btnExport.setPadding(0, 0, 0, 0)
                     TooltipCompat.setTooltipText(b.btnExport, "Export Voice Note")
                 }
                 updateUI()
             }
-        )
+        }
+        ttsExportListener = listener
+        manager.addListener(listener)
     }
 
     private fun onExportButtonClicked() {
@@ -685,12 +708,7 @@ class TtsFragment : Fragment() {
         playbackJob = viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
             audioTrack?.play()
 
-            while (isActive) {
-                if (playbackState == PlaybackState.PAUSED) {
-                    delay(50)
-                    continue
-                }
-
+            while (isActive && playbackState == PlaybackState.PLAYING) {
                 val buffer: ShortArray?
                 synchronized(pcmBufferLock) {
                     buffer = fullPcmBuffer
@@ -711,6 +729,7 @@ class TtsFragment : Fragment() {
                     audioTrack?.stop()
                     withContext(Dispatchers.Main) {
                         playbackState = PlaybackState.PAUSED
+                        playbackJob = null
                         currentSamplePosition = 0
                         clearTextHighlight()
                         mediaSessionHelper?.dismiss()
@@ -732,7 +751,7 @@ class TtsFragment : Fragment() {
         audioTrack?.pause()
         audioTrack?.flush()
         if (playbackState == PlaybackState.PLAYING) {
-            audioTrack?.play()
+            startPlaybackLoop()
         }
         updateProgressDisplay(currentSamplePosition, buffer.size)
         syncMediaSession()
@@ -926,7 +945,10 @@ class TtsFragment : Fragment() {
 
     override fun onDestroyView() {
         super.onDestroyView()
-        exportManager?.clearListeners()
+        ttsExportListener?.let {
+            exportManager?.removeListener(it)
+            ttsExportListener = null
+        }
         exportManager = null
         synthesisJob?.cancel()
         synthesisJob = null

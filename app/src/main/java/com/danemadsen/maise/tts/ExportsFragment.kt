@@ -47,6 +47,7 @@ class ExportsFragment : Fragment() {
     private var detailSpeed: Float = 1.0f
     private var isDetailSeeking: Boolean = false
     private var lastHighlightIndex: Int = -1
+    private var detailExportListener: ExportProgressListener? = null
 
     override fun onCreateView(
         inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?
@@ -120,6 +121,50 @@ class ExportsFragment : Fragment() {
                 binding.editDetailTitle.clearFocus()
                 true
             } else false
+        }
+
+        // Export progress badge next to save button
+        val exportManager = VoiceNoteExportManager.getInstance(requireContext())
+        detailExportListener?.let { exportManager.removeListener(it) }
+
+        val isThisNoteExporting = exportManager.isExporting && exportManager.currentExportId == note.id
+
+        if (isThisNoteExporting) {
+            binding.txtDetailExportProgress.visibility = View.VISIBLE
+            binding.txtDetailExportProgress.text = "(${exportManager.currentProgressPercent}%)"
+
+            val listener = object : ExportProgressListener {
+                override fun onProgress(done: Int, total: Int, percent: Int) {
+                    _binding?.let { b ->
+                        if (currentOpenNote?.id == note.id) {
+                            b.txtDetailExportProgress.visibility = View.VISIBLE
+                            b.txtDetailExportProgress.text = "($percent%)"
+                        }
+                    }
+                }
+
+                override fun onComplete(note: ExportedVoiceNote) {
+                    _binding?.let { b ->
+                        if (currentOpenNote?.id == note.id) {
+                            b.txtDetailExportProgress.visibility = View.GONE
+                            currentOpenNote = note
+                            initMediaPlayer(note)
+                        }
+                    }
+                }
+
+                override fun onError(error: String) {
+                    _binding?.txtDetailExportProgress?.visibility = View.GONE
+                }
+
+                override fun onCancelled() {
+                    _binding?.txtDetailExportProgress?.visibility = View.GONE
+                }
+            }
+            detailExportListener = listener
+            exportManager.addListener(listener)
+        } else {
+            binding.txtDetailExportProgress.visibility = View.GONE
         }
 
         // Save to Downloads button
@@ -370,6 +415,10 @@ class ExportsFragment : Fragment() {
     }
 
     private fun closeNoteDetail() {
+        detailExportListener?.let {
+            VoiceNoteExportManager.getInstance(requireContext()).removeListener(it)
+            detailExportListener = null
+        }
         saveTitleChange()
         releaseMediaPlayer()
         currentOpenNote = null
@@ -400,6 +449,10 @@ class ExportsFragment : Fragment() {
 
     override fun onDestroyView() {
         super.onDestroyView()
+        detailExportListener?.let {
+            context?.let { ctx -> VoiceNoteExportManager.getInstance(ctx).removeListener(it) }
+            detailExportListener = null
+        }
         releaseMediaPlayer()
         _binding = null
     }

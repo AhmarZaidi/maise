@@ -124,6 +124,7 @@ dependencies {
     implementation 'com.microsoft.onnxruntime:onnxruntime-android:latest.release'
     implementation 'androidx.viewpager2:viewpager2:1.0.0'
     implementation 'androidx.fragment:fragment-ktx:1.6.2'
+    implementation 'androidx.media:media:1.6.0'
 
     // WebRTC Voice Activity Detection — vendored from GitHub releases (avoids JitPack)
     implementation files('libs/android-vad-webrtc-v2.0.9.aar')

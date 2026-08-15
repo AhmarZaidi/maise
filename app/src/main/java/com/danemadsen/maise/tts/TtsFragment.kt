@@ -2,9 +2,11 @@ package com.danemadsen.maise.tts
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.os.Build
 import android.os.Bundle
 import android.text.Spannable
 import android.text.style.BackgroundColorSpan
@@ -52,6 +54,7 @@ class TtsFragment : Fragment() {
     private var audioTrack: AudioTrack? = null
     private var synthesisJob: Job? = null
     private var playbackJob: Job? = null
+    private var mediaSessionHelper: TtsMediaSessionHelper? = null
 
     private val pcmBufferLock = Any()
     private var activeChunks: List<TextChunk> = emptyList()
@@ -86,6 +89,17 @@ class TtsFragment : Fragment() {
 
         currentSpeed = prefs.getFloat(PREF_SPEED, 1.0f)
         updateSpeedDisplay()
+
+        // Initialize Android System Media Session & Notification Helper
+        setupMediaSession()
+
+        // Request notification permission on Android 13+ if needed
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(requireContext(), android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                @Suppress("DEPRECATION")
+                requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 101)
+            }
+        }
 
         setStatus("Loading models\u2026")
         viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
@@ -181,6 +195,42 @@ class TtsFragment : Fragment() {
         updateUI()
     }
 
+    private fun setupMediaSession() {
+        mediaSessionHelper = TtsMediaSessionHelper(
+            context = requireContext().applicationContext,
+            onPlayRequested = {
+                viewLifecycleOwner.lifecycleScope.launch(Dispatchers.Main) {
+                    if (playbackState == PlaybackState.PAUSED || playbackState == PlaybackState.IDLE) {
+                        onMainPlayPauseClicked()
+                    }
+                }
+            },
+            onPauseRequested = {
+                viewLifecycleOwner.lifecycleScope.launch(Dispatchers.Main) {
+                    if (playbackState == PlaybackState.PLAYING) {
+                        onMainPlayPauseClicked()
+                    }
+                }
+            },
+            onRewindRequested = {
+                viewLifecycleOwner.lifecycleScope.launch(Dispatchers.Main) {
+                    seekBySeconds(-5)
+                }
+            },
+            onForwardRequested = {
+                viewLifecycleOwner.lifecycleScope.launch(Dispatchers.Main) {
+                    seekBySeconds(5)
+                }
+            },
+            onSeekRequested = { posMs ->
+                viewLifecycleOwner.lifecycleScope.launch(Dispatchers.Main) {
+                    val targetSample = (posMs * SAMPLE_RATE / 1000).toInt()
+                    seekToSample(targetSample)
+                }
+            }
+        )
+    }
+
     private fun setupVoiceChips() {
         val chipGroup = binding.voiceChipGroup
         chipGroup.removeAllViews()
@@ -258,6 +308,7 @@ class TtsFragment : Fragment() {
         isSynthesisComplete = false
         playbackState = PlaybackState.IDLE
         clearTextHighlight()
+        mediaSessionHelper?.dismiss()
         updateUI()
         updateProgressDisplay(0, 0)
     }
@@ -339,6 +390,7 @@ class TtsFragment : Fragment() {
                 audioTrack?.pause()
                 updateUI()
                 setStatus("Paused")
+                syncMediaSession()
             }
             PlaybackState.PAUSED -> {
                 playbackState = PlaybackState.PLAYING
@@ -353,6 +405,7 @@ class TtsFragment : Fragment() {
                     startSynthesisWorker(startIdx, engine)
                 }
                 startPlaybackLoop()
+                syncMediaSession()
             }
             PlaybackState.IDLE -> {
                 val text = binding.inputText.text?.toString()?.trim()
@@ -375,6 +428,7 @@ class TtsFragment : Fragment() {
                     playbackState = PlaybackState.PLAYING
                     updateUI()
                     startPlaybackLoop()
+                    syncMediaSession()
                     return
                 }
 
@@ -392,6 +446,7 @@ class TtsFragment : Fragment() {
                 setStatus("Synthesizing\u2026")
 
                 startSynthesisWorker(0, engine)
+                syncMediaSession()
             }
         }
     }
@@ -401,7 +456,6 @@ class TtsFragment : Fragment() {
      */
     private fun onSynthesisControlClicked() {
         if (isSynthesizingActive) {
-            // Stop/pause active background synthesis
             synthesisJob?.cancel()
             synthesisJob = null
             updateUI()
@@ -411,7 +465,6 @@ class TtsFragment : Fragment() {
                 setStatus("Synthesis paused")
             }
         } else {
-            // Start or resume background synthesis
             val text = binding.inputText.text?.toString()?.trim()
             if (text.isNullOrEmpty()) {
                 setStatus("Please enter some text.")
@@ -465,6 +518,7 @@ class TtsFragment : Fragment() {
                     if (index == 0 && playbackState == PlaybackState.PLAYING) {
                         withContext(Dispatchers.Main) {
                             startPlaybackLoop()
+                            syncMediaSession()
                         }
                     }
 
@@ -485,6 +539,7 @@ class TtsFragment : Fragment() {
                 isSynthesisComplete = true
                 withContext(Dispatchers.Main) {
                     updateUI()
+                    syncMediaSession()
                     if (playbackState == PlaybackState.PLAYING) {
                         setStatus("Playing\u2026")
                     } else if (playbackState == PlaybackState.IDLE) {
@@ -535,6 +590,7 @@ class TtsFragment : Fragment() {
                         playbackState = PlaybackState.PAUSED
                         currentSamplePosition = 0
                         clearTextHighlight()
+                        mediaSessionHelper?.dismiss()
                         updateUI()
                         updateProgressDisplay(0, bufferSize)
                         setStatus("Done")
@@ -557,6 +613,7 @@ class TtsFragment : Fragment() {
             audioTrack?.play()
         }
         updateProgressDisplay(currentSamplePosition, buffer.size)
+        syncMediaSession()
     }
 
     private fun seekBySeconds(seconds: Int) {
@@ -564,6 +621,25 @@ class TtsFragment : Fragment() {
         val deltaSamples = seconds * SAMPLE_RATE
         val target = (currentSamplePosition + deltaSamples).coerceIn(0, buffer.size)
         seekToSample(target)
+    }
+
+    private fun syncMediaSession() {
+        val voiceName = ALL_VOICES.find { it.id == selectedVoiceId }?.name ?: "Kokoro"
+        val textPreview = cachedText?.take(60) ?: binding.inputText.text?.take(60)?.toString() ?: "Text-to-Speech"
+        val currentPosMs = (currentSamplePosition.toLong() * 1000L / SAMPLE_RATE)
+        val totalDurationMs = ((fullPcmBuffer?.size ?: 0).toLong() * 1000L / SAMPLE_RATE)
+
+        if (playbackState == PlaybackState.PLAYING || playbackState == PlaybackState.PAUSED) {
+            mediaSessionHelper?.updatePlaybackState(
+                isPlaying = (playbackState == PlaybackState.PLAYING),
+                currentPosMs = currentPosMs,
+                totalDurationMs = totalDurationMs,
+                textPreview = textPreview,
+                voiceName = voiceName
+            )
+        } else {
+            mediaSessionHelper?.dismiss()
+        }
     }
 
     private fun ensureAudioTrack() {
@@ -709,6 +785,8 @@ class TtsFragment : Fragment() {
         audioTrack?.stop()
         audioTrack?.release()
         audioTrack = null
+        mediaSessionHelper?.release()
+        mediaSessionHelper = null
         tts?.close()
         tts = null
         _binding = null

@@ -14,16 +14,19 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.SeekBar
+import android.widget.Toast
 import androidx.appcompat.widget.TooltipCompat
 import androidx.core.content.ContextCompat
 import androidx.core.widget.doAfterTextChanged
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
+import androidx.viewpager2.widget.ViewPager2
 import com.danemadsen.maise.PREFS_SETTINGS
 import com.danemadsen.maise.PREF_SPEED_STEP
 import com.danemadsen.maise.R
 import com.danemadsen.maise.databinding.FragmentTtsBinding
 import com.google.android.material.chip.Chip
+import com.google.android.material.snackbar.Snackbar
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -55,6 +58,7 @@ class TtsFragment : Fragment() {
     private var synthesisJob: Job? = null
     private var playbackJob: Job? = null
     private var mediaSessionHelper: TtsMediaSessionHelper? = null
+    private var exportManager: VoiceNoteExportManager? = null
 
     private val pcmBufferLock = Any()
     private var activeChunks: List<TextChunk> = emptyList()
@@ -93,6 +97,9 @@ class TtsFragment : Fragment() {
         // Initialize Android System Media Session & Notification Helper
         setupMediaSession()
 
+        // Initialize Voice Note Exporter
+        exportManager = VoiceNoteExportManager(requireContext().applicationContext, viewLifecycleOwner.lifecycleScope)
+
         // Request notification permission on Android 13+ if needed
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(requireContext(), android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
@@ -123,7 +130,8 @@ class TtsFragment : Fragment() {
 
         binding.inputText.doAfterTextChanged {
             val hasText = !it.isNullOrEmpty()
-            if (playbackState == PlaybackState.IDLE || playbackState == PlaybackState.PAUSED) {
+            val isLocked = (playbackState == PlaybackState.PLAYING || exportManager?.isExporting == true)
+            if (!isLocked) {
                 binding.btnClearText.visibility = if (hasText) View.VISIBLE else View.GONE
             }
             val current = it?.toString()?.trim()
@@ -133,7 +141,8 @@ class TtsFragment : Fragment() {
         }
 
         binding.btnClearText.setOnClickListener {
-            if (playbackState == PlaybackState.IDLE || playbackState == PlaybackState.PAUSED) {
+            val isLocked = (playbackState == PlaybackState.PLAYING || exportManager?.isExporting == true)
+            if (!isLocked) {
                 binding.inputText.text?.clear()
                 clearTextHighlight()
             }
@@ -191,6 +200,9 @@ class TtsFragment : Fragment() {
 
         // Dedicated bottom-right circular synthesis button
         binding.btnSynthesisControl.setOnClickListener { onSynthesisControlClicked() }
+
+        // Export button (runs independently in parallel with live playback)
+        binding.btnExport.setOnClickListener { onExportButtonClicked() }
 
         updateUI()
     }
@@ -381,7 +393,6 @@ class TtsFragment : Fragment() {
 
     /**
      * Main Center Action Button: Pure Play / Pause Toggle.
-     * Starts synthesis automatically when active playback is requested.
      */
     private fun onMainPlayPauseClicked() {
         when (playbackState) {
@@ -496,6 +507,98 @@ class TtsFragment : Fragment() {
         }
     }
 
+    /**
+     * Independent parallel export feature:
+     * Synthesizes the full audio note in background while allowing live playback.
+     */
+    private fun onExportButtonClicked() {
+        val manager = exportManager ?: return
+
+        if (manager.isExporting) {
+            manager.cancelExport()
+            updateUI()
+            Toast.makeText(requireContext(), "Export cancelled", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val text = binding.inputText.text?.toString()?.trim()
+        if (text.isNullOrEmpty()) {
+            Toast.makeText(requireContext(), "Please enter text to export", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val engine = tts ?: run {
+            Toast.makeText(requireContext(), "Engine not ready yet", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        updateUI()
+
+        manager.startExport(
+            text = text,
+            voiceId = selectedVoiceId,
+            speed = currentSpeed,
+            ttsEngine = engine,
+            onProgress = { _, _, percent ->
+                _binding?.let { b ->
+                    b.btnExport.text = "($percent%)"
+                    b.btnExport.setIconResource(R.drawable.ic_clear)
+                    b.btnExport.layoutParams = b.btnExport.layoutParams.apply {
+                        width = ViewGroup.LayoutParams.WRAP_CONTENT
+                    }
+                    val padH = (8 * resources.displayMetrics.density).toInt()
+                    b.btnExport.setPadding(padH, 0, padH, 0)
+                    TooltipCompat.setTooltipText(b.btnExport, "Cancel Export")
+                }
+            },
+            onComplete = { note ->
+                _binding?.let { b ->
+                    b.btnExport.text = ""
+                    b.btnExport.setIconResource(R.drawable.ic_export)
+                    b.btnExport.layoutParams = b.btnExport.layoutParams.apply {
+                        width = (32 * resources.displayMetrics.density).toInt()
+                    }
+                    b.btnExport.setPadding(0, 0, 0, 0)
+                    TooltipCompat.setTooltipText(b.btnExport, "Export Voice Note")
+                }
+                updateUI()
+                val root = _binding?.root ?: return@startExport
+                Snackbar.make(root, "Exported: ${note.title}", Snackbar.LENGTH_LONG)
+                    .setAction("View") {
+                        val pager = activity?.findViewById<ViewPager2>(R.id.viewPager)
+                        pager?.currentItem = 1
+                    }
+                    .show()
+            },
+            onError = { error ->
+                _binding?.let { b ->
+                    b.btnExport.text = ""
+                    b.btnExport.setIconResource(R.drawable.ic_export)
+                    b.btnExport.layoutParams = b.btnExport.layoutParams.apply {
+                        width = (32 * resources.displayMetrics.density).toInt()
+                    }
+                    b.btnExport.setPadding(0, 0, 0, 0)
+                    TooltipCompat.setTooltipText(b.btnExport, "Export Voice Note")
+                }
+                updateUI()
+                Toast.makeText(requireContext(), "Export failed: $error", Toast.LENGTH_LONG).show()
+            },
+            onCancelled = {
+                _binding?.let { b ->
+                    b.btnExport.text = ""
+                    b.btnExport.setIconResource(R.drawable.ic_export)
+                    b.btnExport.layoutParams = b.btnExport.layoutParams.apply {
+                        width = (32 * resources.displayMetrics.density).toInt()
+                    }
+                    b.btnExport.setPadding(0, 0, 0, 0)
+                    TooltipCompat.setTooltipText(b.btnExport, "Export Voice Note")
+                }
+                updateUI()
+            }
+        )
+        updateUI()
+    }
+
     private fun startSynthesisWorker(startIndex: Int, engine: KokoroTTS) {
         val totalChunks = activeChunks.size
         synthesisJob = viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
@@ -597,7 +700,6 @@ class TtsFragment : Fragment() {
                     }
                     break
                 } else {
-                    // Waiting for next synthesized chunk
                     delay(30)
                 }
             }
@@ -669,9 +771,10 @@ class TtsFragment : Fragment() {
 
     private fun updateUI() {
         val b = _binding ?: return
-        val isInputLocked = (playbackState == PlaybackState.PLAYING)
+        val isExporting = exportManager?.isExporting == true
+        val isInputLocked = (playbackState == PlaybackState.PLAYING || isExporting)
 
-        // Lock/unlock input editing & clear button while actively playing
+        // Lock/unlock input editing & clear button
         b.inputText.isFocusable = !isInputLocked
         b.inputText.isFocusableInTouchMode = !isInputLocked
         b.inputText.isCursorVisible = !isInputLocked
@@ -698,6 +801,17 @@ class TtsFragment : Fragment() {
         } else {
             b.btnSynthesisControl.setIconResource(R.drawable.ic_synthesize)
             TooltipCompat.setTooltipText(b.btnSynthesisControl, "Synthesize / Resume Synthesis")
+        }
+
+        // Export button state
+        if (!isExporting) {
+            b.btnExport.text = ""
+            b.btnExport.setIconResource(R.drawable.ic_export)
+            b.btnExport.layoutParams = b.btnExport.layoutParams.apply {
+                width = (32 * resources.displayMetrics.density).toInt()
+            }
+            b.btnExport.setPadding(0, 0, 0, 0)
+            TooltipCompat.setTooltipText(b.btnExport, "Export Voice Note")
         }
     }
 
@@ -780,14 +894,30 @@ class TtsFragment : Fragment() {
 
     override fun onDestroyView() {
         super.onDestroyView()
+        exportManager?.cancelExport()
+        exportManager = null
         synthesisJob?.cancel()
+        synthesisJob = null
         playbackJob?.cancel()
-        audioTrack?.stop()
-        audioTrack?.release()
+        playbackJob = null
+        try {
+            audioTrack?.stop()
+            audioTrack?.release()
+        } catch (e: Exception) {
+            // Safe ignore
+        }
         audioTrack = null
-        mediaSessionHelper?.release()
+        try {
+            mediaSessionHelper?.release()
+        } catch (e: Exception) {
+            // Safe ignore
+        }
         mediaSessionHelper = null
-        tts?.close()
+        try {
+            tts?.close()
+        } catch (e: Exception) {
+            // Safe ignore
+        }
         tts = null
         _binding = null
     }

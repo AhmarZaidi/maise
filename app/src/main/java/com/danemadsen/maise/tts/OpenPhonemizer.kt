@@ -23,6 +23,8 @@ class OpenPhonemizer(context: Context, private val env: OrtEnvironment) {
     private val session: OrtSession
     private val dictionary: Map<String, String>
     private val oovWordCache = ConcurrentHashMap<String, String>()
+    @Volatile
+    private var isClosed = false
 
     init {
         val modelFile = copyAssetToFile(context, "open-phonemizer.onnx")
@@ -38,20 +40,16 @@ class OpenPhonemizer(context: Context, private val env: OrtEnvironment) {
         dictionary = loadDictionary(context)
     }
 
-    /**
-     * Load the flat en_us word→phonemes map from dictionary.json using a streaming
-     * JSON reader so the 10 MB file doesn't need to be in memory all at once.
-     */
     private fun loadDictionary(context: Context): Map<String, String> {
         return try {
             val map = HashMap<String, String>(130_000)
             context.assets.open("dictionary.json").use { stream ->
                 JsonReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
-                    reader.beginObject()                       // {
+                    reader.beginObject()
                     while (reader.hasNext()) {
-                        val lang = reader.nextName()           // "en_us"
+                        val lang = reader.nextName()
                         if (lang == "en_us") {
-                            reader.beginObject()               // {
+                            reader.beginObject()
                             while (reader.hasNext()) {
                                 val word     = reader.nextName()
                                 val phonemes = reader.nextString()
@@ -71,45 +69,49 @@ class OpenPhonemizer(context: Context, private val env: OrtEnvironment) {
         }
     }
 
-    /**
-     * Convert a full sentence to IPA phonemes.
-     * Words are looked up in the dictionary first; unknown words fall back to the model with caching.
-     */
+    @Synchronized
     fun phonemize(text: String): String {
-        val tokens = WORD_REGEX.findAll(normalizeText(text)).map { it.value }.toList()
-        val sb = StringBuilder()
+        if (isClosed) return ""
+        return try {
+            val tokens = WORD_REGEX.findAll(normalizeText(text)).map { it.value }.toList()
+            val sb = StringBuilder()
 
-        for (token in tokens) {
-            val isPunct = token.matches(Regex("""[^\w']+"""))
+            for (token in tokens) {
+                if (isClosed) return ""
+                val isPunct = token.matches(Regex("""[^\w']+"""))
 
-            if (isPunct) {
-                when {
-                    token in PUNCTUATION_BEFORE -> {
-                        if (sb.endsWith(" ")) sb.deleteCharAt(sb.length - 1)
-                        sb.append(token)
+                if (isPunct) {
+                    when {
+                        token in PUNCTUATION_BEFORE -> {
+                            if (sb.endsWith(" ")) sb.deleteCharAt(sb.length - 1)
+                            sb.append(token)
+                        }
+                        token in PUNCTUATION_AFTER -> sb.append(token)
+                        else -> {
+                            if (sb.isNotEmpty() && !sb.endsWith(" ")) sb.append(" ")
+                            sb.append(token)
+                        }
                     }
-                    token in PUNCTUATION_AFTER -> sb.append(token)
-                    else -> {
-                        if (sb.isNotEmpty() && !sb.endsWith(" ")) sb.append(" ")
-                        sb.append(token)
+                } else {
+                    if (sb.isNotEmpty() && !sb.endsWith(" ") &&
+                        !sb.last().toString().let { it in PUNCTUATION_AFTER }
+                    ) {
+                        sb.append(" ")
                     }
+                    val word = token.lowercase()
+                    val phonemes = dictionary[word] ?: oovWordCache.getOrPut(word) { phonemizeWord(word) }
+                    sb.append(phonemes)
                 }
-            } else {
-                if (sb.isNotEmpty() && !sb.endsWith(" ") &&
-                    !sb.last().toString().let { it in PUNCTUATION_AFTER }
-                ) {
-                    sb.append(" ")
-                }
-                val word = token.lowercase()
-                val phonemes = dictionary[word] ?: oovWordCache.getOrPut(word) { phonemizeWord(word) }
-                sb.append(phonemes)
             }
-        }
 
-        return sb.toString().trim()
+            sb.toString().trim()
+        } catch (e: Exception) {
+            ""
+        }
     }
 
     private fun phonemizeWord(word: String): String {
+        if (isClosed) return ""
         val encoded = encode(word)
         val padded  = LongArray(64) { i -> if (i < encoded.size) encoded[i].toLong() else 0L }
 
@@ -120,14 +122,12 @@ class OpenPhonemizer(context: Context, private val env: OrtEnvironment) {
         )
 
         val results = session.run(mapOf("text" to inputTensor))
-        // Output shape: [1, 64, 64]  (batch=1, seq_len=64, vocab=64)
         @Suppress("UNCHECKED_CAST")
         val logits = (results[0].value as Array<Array<FloatArray>>)[0]
 
         inputTensor.close()
         results.close()
 
-        // 1. Argmax across vocab dimension for each position
         val argmax = IntArray(logits.size) { pos ->
             var best = 0
             for (i in 1 until logits[pos].size) {
@@ -136,23 +136,29 @@ class OpenPhonemizer(context: Context, private val env: OrtEnvironment) {
             best
         }
 
-        // 2. CTC decode: collapse consecutive identical tokens, then remove blanks (ID 0)
         val sb = StringBuilder()
         var prev = -1
         for (id in argmax) {
-            if (id == prev) continue          // remove consecutive duplicate
+            if (id == prev) continue
             prev = id
-            if (id == BLANK_ID) continue      // remove blank/pad
-            if (id == END_ID)   break         // stop at <end>
+            if (id == BLANK_ID) continue
+            if (id == END_ID)   break
             val sym = tokenizer.phonemeSymbols[id] ?: continue
-            if (sym.startsWith("<")) continue // skip any remaining special tokens
+            if (sym.startsWith("<")) continue
             sb.append(sym)
         }
         return sb.toString()
     }
 
+    @Synchronized
     fun close() {
+        if (isClosed) return
+        isClosed = true
         oovWordCache.clear()
-        session.close()
+        try {
+            session.close()
+        } catch (e: Exception) {
+            // Ignored
+        }
     }
 }

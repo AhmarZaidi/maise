@@ -99,6 +99,8 @@ class KokoroTTS(private val context: Context) {
     private val phonemizer: OpenPhonemizer
     private val session: OrtSession
     private val voiceCache = ConcurrentHashMap<String, FloatArray>()
+    @Volatile
+    private var isClosed = false
 
     init {
         phonemizer = OpenPhonemizer(context, env)
@@ -119,54 +121,62 @@ class KokoroTTS(private val context: Context) {
      * Synthesize [text] using [voiceId] at [speed] (1.0 = normal).
      * Returns raw 16-bit PCM samples at [SAMPLE_RATE] Hz, mono.
      */
+    @Synchronized
     fun synthesize(text: String, voiceId: String, speed: Float = 1.0f): ShortArray {
-        // 1. Phonemize
-        val phonemes = phonemizer.phonemize(text)
+        if (isClosed) return ShortArray(0)
+        return try {
+            // 1. Phonemize
+            val phonemes = phonemizer.phonemize(text)
+            if (isClosed || phonemes.isEmpty()) return ShortArray(0)
 
-        // 2. Tokenize phonemes (wraps with special token 0 on both ends)
-        val tokens = OpenPhonemizerOutputTokenizer.encode(phonemes)
+            // 2. Tokenize phonemes (wraps with special token 0 on both ends)
+            val tokens = OpenPhonemizerOutputTokenizer.encode(phonemes)
+            if (tokens.isEmpty()) return ShortArray(0)
 
-        // n_tokens is phoneme count without the two wrapping special tokens, capped at 509
-        val nTokens = minOf(maxOf(tokens.size - 2, 0), MAX_PHONEME_LENGTH - 1)
+            // n_tokens is phoneme count without the two wrapping special tokens, capped at 509
+            val nTokens = minOf(maxOf(tokens.size - 2, 0), MAX_PHONEME_LENGTH - 1)
 
-        // 3. Load voice style embedding from memory cache
-        val styleData = loadVoiceStyle(voiceId, nTokens)
+            // 3. Load voice style embedding from memory cache
+            val styleData = loadVoiceStyle(voiceId, nTokens)
 
-        // 4. Build ONNX inputs
-        val inputIdsBuf = LongBuffer.wrap(LongArray(tokens.size) { tokens[it].toLong() })
-        val inputIds = OnnxTensor.createTensor(env, inputIdsBuf, longArrayOf(1, tokens.size.toLong()))
+            // 4. Build ONNX inputs
+            val inputIdsBuf = LongBuffer.wrap(LongArray(tokens.size) { tokens[it].toLong() })
+            val inputIds = OnnxTensor.createTensor(env, inputIdsBuf, longArrayOf(1, tokens.size.toLong()))
 
-        val styleBuf = FloatBuffer.wrap(styleData)
-        val style = OnnxTensor.createTensor(env, styleBuf, longArrayOf(1, STYLE_DIM.toLong()))
+            val styleBuf = FloatBuffer.wrap(styleData)
+            val style = OnnxTensor.createTensor(env, styleBuf, longArrayOf(1, STYLE_DIM.toLong()))
 
-        val speedBuf = FloatBuffer.wrap(floatArrayOf(speed))
-        val speedTensor = OnnxTensor.createTensor(env, speedBuf, longArrayOf(1))
+            val speedBuf = FloatBuffer.wrap(floatArrayOf(speed))
+            val speedTensor = OnnxTensor.createTensor(env, speedBuf, longArrayOf(1))
 
-        // 5. Run inference
-        val inputs = mapOf(
-            "input_ids" to inputIds,
-            "style"     to style,
-            "speed"     to speedTensor,
-        )
-        val results = session.run(inputs)
+            // 5. Run inference
+            val inputs = mapOf(
+                "input_ids" to inputIds,
+                "style"     to style,
+                "speed"     to speedTensor,
+            )
+            val results = session.run(inputs)
 
-        // 6. Extract waveform — shape [1, N] or [N]
-        val waveform: FloatArray = extractWaveform(results[0].value)
+            // 6. Extract waveform — shape [1, N] or [N]
+            val waveform: FloatArray = extractWaveform(results[0].value)
 
-        inputIds.close()
-        style.close()
-        speedTensor.close()
-        results.close()
+            inputIds.close()
+            style.close()
+            speedTensor.close()
+            results.close()
 
-        // 7. Fast Direct Float32 [-1, 1] -> Int16 PCM conversion without intermediate allocations
-        val pcm = ShortArray(waveform.size)
-        for (i in waveform.indices) {
-            val sample = waveform[i]
-            pcm[i] = if (sample >= 1.0f) 32767
-            else if (sample <= -1.0f) -32767
-            else (sample * 32767f).toInt().toShort()
+            // 7. Fast Direct Float32 [-1, 1] -> Int16 PCM conversion without intermediate allocations
+            val pcm = ShortArray(waveform.size)
+            for (i in waveform.indices) {
+                val sample = waveform[i]
+                pcm[i] = if (sample >= 1.0f) 32767
+                else if (sample <= -1.0f) -32767
+                else (sample * 32767f).toInt().toShort()
+            }
+            pcm
+        } catch (e: Exception) {
+            ShortArray(0)
         }
-        return pcm
     }
 
     private fun loadVoiceStyle(voiceId: String, nTokens: Int): FloatArray {
@@ -199,9 +209,16 @@ class KokoroTTS(private val context: Context) {
         else -> FloatArray(0)
     }
 
+    @Synchronized
     fun close() {
+        if (isClosed) return
+        isClosed = true
         voiceCache.clear()
-        phonemizer.close()
-        session.close()
+        try {
+            phonemizer.close()
+            session.close()
+        } catch (e: Exception) {
+            // Ignored
+        }
     }
 }

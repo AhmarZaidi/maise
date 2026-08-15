@@ -42,7 +42,7 @@ class MainActivity : AppCompatActivity() {
         TabLayoutMediator(binding.tabLayout, binding.viewPager) { tab, position ->
             tab.text = when (position) {
                 0 -> "TTS"
-                1 -> "Exports"
+                1 -> "Library"
                 2 -> "ASR"
                 else -> "Settings"
             }

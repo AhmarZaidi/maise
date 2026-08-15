@@ -3,7 +3,7 @@ package com.danemadsen.maise.tts
 import android.app.AlertDialog
 import android.content.Context
 import android.media.MediaPlayer
-import android.media.PlaybackParams
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.text.Spannable
@@ -16,6 +16,7 @@ import android.view.inputmethod.EditorInfo
 import android.widget.SeekBar
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
@@ -30,8 +31,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
-import kotlin.math.roundToInt
 
 class ExportsFragment : Fragment() {
 
@@ -43,11 +44,18 @@ class ExportsFragment : Fragment() {
     private var currentOpenNote: ExportedVoiceNote? = null
     private var mediaPlayer: MediaPlayer? = null
     private var playbackMonitorJob: Job? = null
+    private var mediaSessionHelper: VoiceNoteMediaSessionHelper? = null
 
     private var detailSpeed: Float = 1.0f
     private var isDetailSeeking: Boolean = false
     private var lastHighlightIndex: Int = -1
     private var detailExportListener: ExportProgressListener? = null
+
+    private val importAudioLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+        if (uri != null) {
+            importAudioFile(uri)
+        }
+    }
 
     override fun onCreateView(
         inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?
@@ -60,12 +68,18 @@ class ExportsFragment : Fragment() {
         super.onViewCreated(view, savedInstanceState)
         repository = VoiceNoteRepository(requireContext())
 
+        setupMediaSession()
+
         adapter = ExportsAdapter(emptyList()) { note ->
             openNoteDetail(note)
         }
 
         binding.recyclerExports.layoutManager = LinearLayoutManager(requireContext())
         binding.recyclerExports.adapter = adapter
+
+        binding.btnImportAudio.setOnClickListener {
+            importAudioLauncher.launch("audio/*")
+        }
 
         binding.btnDetailBack.setOnClickListener {
             closeNoteDetail()
@@ -84,6 +98,80 @@ class ExportsFragment : Fragment() {
         })
 
         loadNotesList()
+    }
+
+    private fun setupMediaSession() {
+        mediaSessionHelper = VoiceNoteMediaSessionHelper(
+            context = requireContext(),
+            onPlayRequested = {
+                activity?.runOnUiThread {
+                    if (mediaPlayer?.isPlaying == false) togglePlayPause()
+                }
+            },
+            onPauseRequested = {
+                activity?.runOnUiThread {
+                    if (mediaPlayer?.isPlaying == true) togglePlayPause()
+                }
+            },
+            onRewindRequested = {
+                activity?.runOnUiThread {
+                    seekBySeconds(-5)
+                }
+            },
+            onForwardRequested = {
+                activity?.runOnUiThread {
+                    seekBySeconds(5)
+                }
+            },
+            onSeekRequested = { posMs ->
+                activity?.runOnUiThread {
+                    mediaPlayer?.let { player ->
+                        val target = posMs.toInt().coerceIn(0, player.duration)
+                        player.seekTo(target)
+                        updateDetailProgressUI()
+                        syncMediaSession()
+                    }
+                }
+            }
+        )
+    }
+
+    private fun seekBySeconds(seconds: Int) {
+        val player = mediaPlayer ?: return
+        val target = (player.currentPosition + seconds * 1000).coerceIn(0, player.duration)
+        player.seekTo(target)
+        updateDetailProgressUI()
+        syncMediaSession()
+    }
+
+    private fun syncMediaSession(isPlaying: Boolean = mediaPlayer?.isPlaying == true) {
+        val note = currentOpenNote ?: return
+        val player = mediaPlayer ?: return
+        val duration = try { player.duration.toLong() } catch (_: Exception) { 0L }
+        val current = try { player.currentPosition.toLong() } catch (_: Exception) { 0L }
+
+        mediaSessionHelper?.updatePlaybackState(
+            isPlaying = isPlaying,
+            currentPosMs = current,
+            totalDurationMs = duration,
+            title = note.title,
+            voiceName = note.voiceName
+        )
+    }
+
+    private fun importAudioFile(uri: Uri) {
+        viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+            val note = repository.importAudio(uri)
+            withContext(Dispatchers.Main) {
+                if (note != null) {
+                    loadNotesList()
+                    openNoteDetail(note)
+                    Snackbar.make(binding.root, "Imported: ${note.title}", Snackbar.LENGTH_LONG).show()
+                } else {
+                    Toast.makeText(requireContext(), "Failed to import audio file", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
     }
 
     override fun onResume() {
@@ -181,13 +269,39 @@ class ExportsFragment : Fragment() {
         binding.btnDetailDelete.setOnClickListener {
             AlertDialog.Builder(requireContext())
                 .setTitle("Delete Voice Note")
-                .setMessage("Are you sure you want to delete '${note.title}'?")
+                .setMessage("Are you sure you want to delete \"${note.title}\"?")
                 .setPositiveButton("Delete") { _, _ ->
                     repository.deleteNote(note.id)
                     closeNoteDetail()
+                    Toast.makeText(requireContext(), "Deleted", Toast.LENGTH_SHORT).show()
                 }
                 .setNegativeButton("Cancel", null)
                 .show()
+        }
+
+        // Play/Pause button
+        binding.btnDetailPlayPause.setOnClickListener {
+            togglePlayPause()
+        }
+
+        // Replay -5s
+        binding.btnDetailReplay5.setOnClickListener {
+            mediaPlayer?.let { player ->
+                val target = maxOf(0, player.currentPosition - 5000)
+                player.seekTo(target)
+                updateDetailProgressUI()
+                syncMediaSession()
+            }
+        }
+
+        // Forward +5s
+        binding.btnDetailForward5.setOnClickListener {
+            mediaPlayer?.let { player ->
+                val target = minOf(player.duration, player.currentPosition + 5000)
+                player.seekTo(target)
+                updateDetailProgressUI()
+                syncMediaSession()
+            }
         }
 
         // Speed controls
@@ -196,46 +310,30 @@ class ExportsFragment : Fragment() {
 
         binding.btnDetailSpeedDown.setOnClickListener {
             val step = getSpeedStep()
-            val newSpeed = maxOf(0.25f, ((detailSpeed - step) * 100).roundToInt() / 100f)
-            if (newSpeed != detailSpeed) {
-                detailSpeed = newSpeed
-                updateDetailSpeedDisplay()
-                applyPlayerSpeed()
-            }
+            detailSpeed = (detailSpeed - step).coerceIn(0.5f, 2.0f)
+            detailSpeed = (Math.round(detailSpeed * 100.0) / 100.0).toFloat()
+            updateDetailSpeedDisplay()
+            applyPlayerSpeed()
         }
 
         binding.btnDetailSpeedUp.setOnClickListener {
             val step = getSpeedStep()
-            val newSpeed = minOf(3.00f, ((detailSpeed + step) * 100).roundToInt() / 100f)
-            if (newSpeed != detailSpeed) {
-                detailSpeed = newSpeed
-                updateDetailSpeedDisplay()
-                applyPlayerSpeed()
-            }
+            detailSpeed = (detailSpeed + step).coerceIn(0.5f, 2.0f)
+            detailSpeed = (Math.round(detailSpeed * 100.0) / 100.0).toFloat()
+            updateDetailSpeedDisplay()
+            applyPlayerSpeed()
         }
 
-        // Initialize Media Player
+        binding.detailSpeedText.setOnClickListener {
+            detailSpeed = 1.0f
+            updateDetailSpeedDisplay()
+            applyPlayerSpeed()
+        }
+
+        // Initialize Audio Player
         initMediaPlayer(note)
 
-        // Transport controls
-        binding.btnDetailPlayPause.setOnClickListener {
-            togglePlayPause()
-        }
-
-        binding.btnDetailReplay5.setOnClickListener {
-            val player = mediaPlayer ?: return@setOnClickListener
-            val target = maxOf(0, player.currentPosition - 5000)
-            player.seekTo(target)
-            updateDetailProgressUI()
-        }
-
-        binding.btnDetailForward5.setOnClickListener {
-            val player = mediaPlayer ?: return@setOnClickListener
-            val target = minOf(player.duration, player.currentPosition + 5000)
-            player.seekTo(target)
-            updateDetailProgressUI()
-        }
-
+        // Detail SeekBar listener
         binding.detailSeekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                 if (fromUser) {
@@ -255,6 +353,7 @@ class ExportsFragment : Fragment() {
                 val targetMs = ((seekBar?.progress ?: 0).toDouble() / (seekBar?.max ?: 1000) * player.duration).toInt()
                 player.seekTo(targetMs)
                 updateDetailProgressUI()
+                syncMediaSession()
             }
         })
     }
@@ -277,6 +376,7 @@ class ExportsFragment : Fragment() {
                     binding.detailSeekBar.progress = 0
                     clearDetailHighlight()
                     updateDetailProgressUI()
+                    syncMediaSession(isPlaying = false)
                 }
             }
             updateDetailProgressUI()
@@ -291,11 +391,13 @@ class ExportsFragment : Fragment() {
         if (player.isPlaying) {
             player.pause()
             updateDetailPlayButtonUI()
+            syncMediaSession(isPlaying = false)
         } else {
             applyPlayerSpeed()
             player.start()
             updateDetailPlayButtonUI()
             startPlaybackMonitor()
+            syncMediaSession(isPlaying = true)
         }
     }
 
@@ -419,6 +521,7 @@ class ExportsFragment : Fragment() {
             VoiceNoteExportManager.getInstance(requireContext()).removeListener(it)
             detailExportListener = null
         }
+        mediaSessionHelper?.dismiss()
         saveTitleChange()
         releaseMediaPlayer()
         currentOpenNote = null
@@ -453,6 +556,8 @@ class ExportsFragment : Fragment() {
             context?.let { ctx -> VoiceNoteExportManager.getInstance(ctx).removeListener(it) }
             detailExportListener = null
         }
+        mediaSessionHelper?.release()
+        mediaSessionHelper = null
         releaseMediaPlayer()
         _binding = null
     }

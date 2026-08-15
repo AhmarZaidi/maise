@@ -614,11 +614,7 @@ class TtsFragment : Fragment() {
             text = text,
             voiceId = selectedVoiceId,
             speed = currentSpeed,
-            ttsEngine = engine,
-            onProgress = { _, _, _ -> },
-            onComplete = { _ -> },
-            onError = { _ -> },
-            onCancelled = { }
+            ttsEngine = engine
         )
         updateUI()
     }

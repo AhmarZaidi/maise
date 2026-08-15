@@ -182,7 +182,8 @@ class VoiceNoteExportManager private constructor(private val context: Context) {
                 }
 
                 // 5. Fast bulk WAV file writing
-                val audioFile = File(File(context.filesDir, "exports/audio"), audioFileName)
+                val audioDir = File(context.filesDir, "exports/audio").apply { mkdirs() }
+                val audioFile = File(audioDir, audioFileName)
                 WavExporter.writeWavFile(mergedPcm, SAMPLE_RATE, audioFile)
 
                 val durationMs = (totalSamples * 1000L) / SAMPLE_RATE
@@ -207,6 +208,7 @@ class VoiceNoteExportManager private constructor(private val context: Context) {
                     onCompleteListener?.invoke(note)
                 }
             } catch (e: Exception) {
+                android.util.Log.e("VoiceNoteExport", "Export failed", e)
                 isCurrentlyExporting = false
                 currentProgressPercent = 0
                 withContext(Dispatchers.Main) {

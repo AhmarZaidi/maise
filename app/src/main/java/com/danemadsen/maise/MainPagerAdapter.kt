@@ -8,11 +8,10 @@ import com.danemadsen.maise.tts.ExportsFragment
 import com.danemadsen.maise.tts.TtsFragment
 
 class MainPagerAdapter(activity: FragmentActivity) : FragmentStateAdapter(activity) {
-    override fun getItemCount() = 4
+    override fun getItemCount() = 3
     override fun createFragment(position: Int): Fragment = when (position) {
         0    -> TtsFragment()
-        1    -> ExportsFragment()
-        2    -> AsrFragment()
-        else -> SettingsFragment()
+        1    -> AsrFragment()
+        else -> ExportsFragment()
     }
 }

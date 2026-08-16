@@ -35,7 +35,8 @@ data class ExportedVoiceNote(
     var durationMs: Long,
     val createdAt: Long,
     val audioFileName: String,
-    var timings: List<ChunkTiming>
+    var timings: List<ChunkTiming>,
+    var lastPositionMs: Long = 0L
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -46,6 +47,7 @@ data class ExportedVoiceNote(
         put("durationMs", durationMs)
         put("createdAt", createdAt)
         put("audioFileName", audioFileName)
+        put("lastPositionMs", lastPositionMs)
         val timingsArray = JSONArray()
         timings.forEach { timingsArray.put(it.toJson()) }
         put("timings", timingsArray)
@@ -69,7 +71,8 @@ data class ExportedVoiceNote(
                 durationMs = json.getLong("durationMs"),
                 createdAt = json.getLong("createdAt"),
                 audioFileName = json.getString("audioFileName"),
-                timings = timingsList
+                timings = timingsList,
+                lastPositionMs = json.optLong("lastPositionMs", 0L)
             )
         }
     }

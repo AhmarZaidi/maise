@@ -22,13 +22,6 @@ class SettingsFragment : Fragment() {
     private var _binding: FragmentSettingsBinding? = null
     private val binding get() = _binding!!
 
-    private val themeModes = listOf(
-        MaiseApplication.THEME_SYSTEM,
-        MaiseApplication.THEME_LIGHT,
-        MaiseApplication.THEME_DARK
-    )
-    private val themeLabels = listOf("System Default", "Light", "Dark")
-
     private val speedSteps = listOf(0.01f, 0.05f, 0.10f, 0.25f)
     private val speedStepLabels = listOf("0.01", "0.05 (Default)", "0.10", "0.25")
 
@@ -46,23 +39,28 @@ class SettingsFragment : Fragment() {
 
         val prefs = requireContext().getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE)
 
-        // Setup Theme Selector
+        binding.btnSettingsBack.setOnClickListener {
+            (activity as? MainActivity)?.closeSettings()
+        }
+
+        // Setup Theme Selector with Pill Chips
         val currentThemeMode = prefs.getString(PREF_THEME_MODE, MaiseApplication.THEME_SYSTEM) ?: MaiseApplication.THEME_SYSTEM
-        val themeAdapter = ArrayAdapter(requireContext(), android.R.layout.simple_spinner_dropdown_item, themeLabels)
-        binding.themeSpinner.adapter = themeAdapter
+        when (currentThemeMode) {
+            MaiseApplication.THEME_LIGHT -> binding.chipThemeLight.isChecked = true
+            MaiseApplication.THEME_DARK  -> binding.chipThemeDark.isChecked = true
+            else                         -> binding.chipThemeSystem.isChecked = true
+        }
 
-        val selectedThemeIndex = themeModes.indexOf(currentThemeMode).takeIf { it >= 0 } ?: 0
-        binding.themeSpinner.setSelection(selectedThemeIndex)
-
-        binding.themeSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                val selectedMode = themeModes[position]
-                if (selectedMode != prefs.getString(PREF_THEME_MODE, MaiseApplication.THEME_SYSTEM)) {
-                    prefs.edit().putString(PREF_THEME_MODE, selectedMode).apply()
-                    MaiseApplication.applyThemeMode(selectedMode)
-                }
+        binding.chipGroupTheme.setOnCheckedStateChangeListener { _, checkedIds ->
+            val selectedMode = when {
+                checkedIds.contains(R.id.chipThemeLight)  -> MaiseApplication.THEME_LIGHT
+                checkedIds.contains(R.id.chipThemeDark)   -> MaiseApplication.THEME_DARK
+                else                                      -> MaiseApplication.THEME_SYSTEM
             }
-            override fun onNothingSelected(parent: AdapterView<*>?) {}
+            if (selectedMode != prefs.getString(PREF_THEME_MODE, MaiseApplication.THEME_SYSTEM)) {
+                prefs.edit().putString(PREF_THEME_MODE, selectedMode).apply()
+                MaiseApplication.applyThemeMode(selectedMode)
+            }
         }
 
         // Setup Speed Step Selector
@@ -98,8 +96,8 @@ class SettingsFragment : Fragment() {
             }
         }
 
-        binding.reportButton.setOnClickListener {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/Mobile-Artificial-Intelligence/maise/issues")))
+        binding.viewOnGitHubButton.setOnClickListener {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/Mobile-Artificial-Intelligence/maise")))
         }
     }
 

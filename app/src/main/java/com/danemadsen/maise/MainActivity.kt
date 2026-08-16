@@ -4,6 +4,8 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.view.View
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -18,12 +20,9 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
 
-    // Request RECORD_AUDIO so the background RecognitionService can record.
-    // The service cannot prompt for permissions itself, so this must happen
-    // while the app is in the foreground at least once.
     private val requestRecordAudio = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { /* result ignored — service checks the grant state itself at call time */ }
+    ) { /* result ignored */ }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -37,32 +36,63 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.viewPager.adapter = MainPagerAdapter(this)
-        binding.viewPager.offscreenPageLimit = 3
+        binding.viewPager.offscreenPageLimit = 2
 
+        // Tab order: TTS (0), ASR (1), Library (2)
         TabLayoutMediator(binding.tabLayout, binding.viewPager) { tab, position ->
             tab.text = when (position) {
                 0 -> "TTS"
-                1 -> "Library"
-                2 -> "ASR"
-                else -> "Settings"
+                1 -> "ASR"
+                else -> "Library"
             }
         }.attach()
 
-        // Prompt for microphone access on first launch so the background ASR
-        // service is ready to use without the user opening the app again.
+        // Top right settings icon button
+        binding.btnTopSettings.setOnClickListener {
+            openSettings()
+        }
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (binding.settingsOverlayContainer.visibility == View.VISIBLE) {
+                    closeSettings()
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                }
+            }
+        })
+
+        // Prompt for microphone access on first launch
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED) {
             requestRecordAudio.launch(Manifest.permission.RECORD_AUDIO)
         }
 
-        // Keep-alive service: DATA_SYNC foreground, keeps the process alive on restarts.
+        // Keep-alive service: DATA_SYNC foreground
         startService(Intent(this, MaiseKeepAliveService::class.java))
 
-        // Pre-start the ASR service so it is in "started" state before any speech
-        // client binds to it. START_STICKY ensures the service restarts if killed.
+        // Pre-start ASR service
         startService(Intent(this, MaiseAsrService::class.java))
 
         handleTabIntent(intent)
+    }
+
+    fun openSettings() {
+        val fragment = SettingsFragment()
+        supportFragmentManager.beginTransaction()
+            .setCustomAnimations(android.R.anim.fade_in, android.R.anim.fade_out)
+            .replace(R.id.settingsOverlayContainer, fragment)
+            .commit()
+        binding.settingsOverlayContainer.visibility = View.VISIBLE
+    }
+
+    fun closeSettings() {
+        binding.settingsOverlayContainer.visibility = View.GONE
+        val fragment = supportFragmentManager.findFragmentById(R.id.settingsOverlayContainer)
+        if (fragment != null) {
+            supportFragmentManager.beginTransaction().remove(fragment).commit()
+        }
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -72,8 +102,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun handleTabIntent(intent: Intent?) {
         val targetTab = intent?.getIntExtra("open_tab", -1) ?: -1
-        if (targetTab in 0..3) {
+        if (targetTab in 0..2) {
             binding.viewPager.currentItem = targetTab
+        } else if (targetTab == 3) {
+            openSettings()
         }
     }
 }

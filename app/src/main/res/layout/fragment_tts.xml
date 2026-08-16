@@ -103,20 +103,25 @@
             android:layout_height="wrap_content"
             android:orientation="horizontal"
             android:gravity="center_vertical"
-            android:layout_marginBottom="10dp">
+            android:layout_marginBottom="8dp">
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnSpeedDown"
-                android:layout_width="44dp"
-                android:layout_height="44dp"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
+                android:insetLeft="0dp"
+                android:insetRight="0dp"
                 android:padding="0dp"
                 app:icon="@drawable/ic_remove"
                 app:iconGravity="textStart"
                 app:iconPadding="0dp"
                 app:iconTint="@color/on_surface"
-                style="?attr/materialButtonOutlinedStyle" />
+                app:backgroundTint="@color/surface_variant"
+                app:cornerRadius="20dp"
+                style="?attr/materialButtonOutlinedStyle"
+                app:strokeWidth="0dp" />
 
             <TextView
                 android:id="@+id/speedText"
@@ -125,111 +130,160 @@
                 android:layout_weight="1"
                 android:text="Speed: 1.00x"
                 android:textColor="@color/on_surface"
-                android:textSize="14sp"
+                android:textSize="13sp"
                 android:textStyle="bold"
                 android:gravity="center" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnSpeedUp"
-                android:layout_width="44dp"
-                android:layout_height="44dp"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
+                android:insetLeft="0dp"
+                android:insetRight="0dp"
                 android:padding="0dp"
                 app:icon="@drawable/ic_add"
                 app:iconGravity="textStart"
                 app:iconPadding="0dp"
                 app:iconTint="@color/on_surface"
-                style="?attr/materialButtonOutlinedStyle" />
+                app:backgroundTint="@color/surface_variant"
+                app:cornerRadius="20dp"
+                style="?attr/materialButtonOutlinedStyle"
+                app:strokeWidth="0dp" />
 
         </LinearLayout>
 
-        <!-- Progress Bar & Time Labels -->
+        <!-- Android 15 Waveform Audio Scrubber & Time Labels -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:layout_marginBottom="12dp">
+
+            <com.danemadsen.maise.tts.WaveformSeekBar
+                android:id="@+id/audioWaveformSeekBar"
+                android:layout_width="match_parent"
+                android:layout_height="44dp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:layout_marginTop="2dp"
+                android:paddingStart="4dp"
+                android:paddingEnd="4dp">
+
+                <TextView
+                    android:id="@+id/currentTimeText"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="00:00"
+                    android:textColor="@color/hint_text"
+                    android:textSize="12sp" />
+
+                <TextView
+                    android:id="@+id/totalTimeText"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="00:00"
+                    android:textColor="@color/hint_text"
+                    android:textSize="12sp" />
+
+            </LinearLayout>
+
+        </LinearLayout>
+
+        <!-- Circular Music Player Controls: [-5s] [Play/Pause] [+5s] -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="horizontal"
             android:gravity="center_vertical"
-            android:layout_marginBottom="12dp">
-
-            <SeekBar
-                android:id="@+id/audioSeekBar"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:max="1000"
-                android:progress="0"
-                android:progressTint="@color/on_surface"
-                android:thumbTint="@color/on_surface" />
-
-            <TextView
-                android:id="@+id/timeText"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="8dp"
-                android:text="00:00 / 00:00"
-                android:textColor="@color/hint_text"
-                android:textSize="12sp" />
-
-        </LinearLayout>
-
-        <!-- Symmetrical Playback Controls Row: [-5s] [Play/Pause] [+5s] -->
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="horizontal"
-            android:gravity="center"
             android:layout_marginBottom="8dp">
 
+            <View
+                android:layout_width="0dp"
+                android:layout_height="0dp"
+                android:layout_weight="1" />
+
+            <!-- -5s Circular Button -->
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnReplay5"
-                android:layout_width="0dp"
+                style="?attr/materialButtonOutlinedStyle"
+                app:strokeWidth="0dp"
+                android:layout_width="48dp"
                 android:layout_height="48dp"
-                android:layout_weight="0.8"
-                android:layout_marginEnd="6dp"
-                android:paddingLeft="8dp"
-                android:paddingRight="8dp"
-                android:text="-5s"
-                android:textAllCaps="false"
-                android:textSize="13sp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:insetLeft="0dp"
+                android:insetRight="0dp"
+                android:padding="0dp"
                 app:icon="@drawable/ic_replay_5"
-                app:iconSize="18dp"
-                app:iconPadding="4dp"
-                style="?attr/materialButtonOutlinedStyle" />
+                app:iconSize="22dp"
+                app:iconGravity="textStart"
+                app:iconPadding="0dp"
+                app:iconTint="@color/on_surface"
+                app:backgroundTint="@color/surface_variant"
+                app:cornerRadius="24dp"
+                android:contentDescription="Replay 5 seconds" />
 
+            <View
+                android:layout_width="0dp"
+                android:layout_height="0dp"
+                android:layout_weight="1" />
+
+            <!-- Main Play/Pause Large Circular Button -->
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnPlayPause"
-                android:layout_width="0dp"
-                android:layout_height="48dp"
-                android:layout_weight="2.2"
-                android:layout_marginStart="6dp"
-                android:layout_marginEnd="6dp"
-                android:paddingLeft="12dp"
-                android:paddingRight="12dp"
-                android:text="Play"
-                android:textAllCaps="false"
-                android:textSize="14sp"
-                android:maxLines="1"
-                android:singleLine="true"
+                android:layout_width="64dp"
+                android:layout_height="64dp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:insetLeft="0dp"
+                android:insetRight="0dp"
+                android:padding="0dp"
                 app:icon="@drawable/ic_play"
-                app:iconSize="20dp"
-                app:iconPadding="6dp" />
+                app:iconSize="28dp"
+                app:iconGravity="textStart"
+                app:iconPadding="0dp"
+                app:iconTint="@color/surface"
+                app:backgroundTint="@color/on_surface"
+                app:cornerRadius="32dp"
+                app:elevation="3dp"
+                android:contentDescription="Play or Pause" />
 
+            <View
+                android:layout_width="0dp"
+                android:layout_height="0dp"
+                android:layout_weight="1" />
+
+            <!-- +5s Circular Button -->
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnForward5"
-                android:layout_width="0dp"
+                style="?attr/materialButtonOutlinedStyle"
+                app:strokeWidth="0dp"
+                android:layout_width="48dp"
                 android:layout_height="48dp"
-                android:layout_weight="0.8"
-                android:layout_marginStart="6dp"
-                android:paddingLeft="8dp"
-                android:paddingRight="8dp"
-                android:text="+5s"
-                android:textAllCaps="false"
-                android:textSize="13sp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:insetLeft="0dp"
+                android:insetRight="0dp"
+                android:padding="0dp"
                 app:icon="@drawable/ic_forward_5"
-                app:iconSize="18dp"
-                app:iconPadding="4dp"
-                style="?attr/materialButtonOutlinedStyle" />
+                app:iconSize="22dp"
+                app:iconGravity="textStart"
+                app:iconPadding="0dp"
+                app:iconTint="@color/on_surface"
+                app:backgroundTint="@color/surface_variant"
+                app:cornerRadius="24dp"
+                android:contentDescription="Forward 5 seconds" />
+
+            <View
+                android:layout_width="0dp"
+                android:layout_height="0dp"
+                android:layout_weight="1" />
 
         </LinearLayout>
 

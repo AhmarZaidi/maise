@@ -7,4 +7,5 @@
     <color name="on_surface">#FFFFFF</color>
     <color name="hint_text">#99FFFFFF</color>
     <color name="highlight_text_bg">#38FFFFFF</color>
+    <color name="destructive_red">#FF5252</color>
 </resources>

@@ -178,27 +178,29 @@ class TtsFragment : Fragment() {
             }
         }
 
-        binding.audioSeekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                if (fromUser) {
-                    val buffer = fullPcmBuffer ?: return
-                    val targetSample = (progress.toDouble() / (seekBar?.max ?: 1000) * buffer.size).toInt()
-                    binding.timeText.text = "${formatTime(targetSample)} / ${formatTime(buffer.size)}"
+        binding.audioWaveformSeekBar.onProgressChanged = { progress, fromUser ->
+            if (fromUser) {
+                val buffer = fullPcmBuffer
+                if (buffer != null && buffer.isNotEmpty()) {
+                    val targetSample = (progress.toDouble() / binding.audioWaveformSeekBar.max * buffer.size).toInt()
+                    binding.currentTimeText.text = formatTime(targetSample)
                 }
             }
+        }
 
-            override fun onStartTrackingTouch(seekBar: SeekBar?) {
-                isSeekingByUser = true
-            }
+        binding.audioWaveformSeekBar.onStartTrackingTouch = {
+            isSeekingByUser = true
+        }
 
-            override fun onStopTrackingTouch(seekBar: SeekBar?) {
-                isSeekingByUser = false
-                val buffer = fullPcmBuffer ?: return
-                val targetSample = ((seekBar?.progress ?: 0).toDouble() / (seekBar?.max ?: 1000) * buffer.size)
+        binding.audioWaveformSeekBar.onStopTrackingTouch = { progress ->
+            isSeekingByUser = false
+            val buffer = fullPcmBuffer
+            if (buffer != null && buffer.isNotEmpty()) {
+                val targetSample = ((progress.toDouble() / binding.audioWaveformSeekBar.max) * buffer.size)
                     .toInt().coerceIn(0, buffer.size)
                 seekToSample(targetSample)
             }
-        })
+        }
 
         binding.btnReplay5.setOnClickListener { seekBySeconds(-5) }
         binding.btnForward5.setOnClickListener { seekBySeconds(5) }
@@ -399,6 +401,7 @@ class TtsFragment : Fragment() {
             offset += pcm.size
         }
         fullPcmBuffer = merged
+        _binding?.audioWaveformSeekBar?.loadWaveformFromPcm(merged)
     }
 
     /**
@@ -563,7 +566,7 @@ class TtsFragment : Fragment() {
                 Snackbar.make(root, "Exported: ${note.title}", Snackbar.LENGTH_LONG)
                     .setAction("View") {
                         val pager = activity?.findViewById<ViewPager2>(R.id.viewPager)
-                        pager?.currentItem = 1
+                        pager?.currentItem = 2
                     }
                     .show()
             }
@@ -824,11 +827,9 @@ class TtsFragment : Fragment() {
         // Main Center Play / Pause button
         when (playbackState) {
             PlaybackState.PLAYING -> {
-                b.btnPlayPause.text = "Pause"
                 b.btnPlayPause.setIconResource(R.drawable.ic_pause)
             }
             PlaybackState.PAUSED, PlaybackState.IDLE -> {
-                b.btnPlayPause.text = "Play"
                 b.btnPlayPause.setIconResource(R.drawable.ic_play)
             }
         }
@@ -869,13 +870,15 @@ class TtsFragment : Fragment() {
     private fun updateProgressDisplay(currentSample: Int, totalSamples: Int) {
         val b = _binding ?: return
         if (totalSamples > 0) {
-            val progress = ((currentSample.toDouble() / totalSamples) * b.audioSeekBar.max).toInt()
-            b.audioSeekBar.progress = progress
-            b.timeText.text = "${formatTime(currentSample)} / ${formatTime(totalSamples)}"
+            val progress = ((currentSample.toDouble() / totalSamples) * b.audioWaveformSeekBar.max).toInt()
+            b.audioWaveformSeekBar.progress = progress
+            b.currentTimeText.text = formatTime(currentSample)
+            b.totalTimeText.text = formatTime(totalSamples)
             highlightSpokenText(currentSample)
         } else {
-            b.audioSeekBar.progress = 0
-            b.timeText.text = "00:00 / 00:00"
+            b.audioWaveformSeekBar.progress = 0
+            b.currentTimeText.text = "00:00"
+            b.totalTimeText.text = "00:00"
             clearTextHighlight()
         }
     }

@@ -13,7 +13,6 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
-import android.widget.SeekBar
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
@@ -49,6 +48,7 @@ class ExportsFragment : Fragment() {
     private var detailSpeed: Float = 1.0f
     private var isDetailSeeking: Boolean = false
     private var lastHighlightIndex: Int = -1
+    private var isLooping: Boolean = false
     private var detailExportListener: ExportProgressListener? = null
 
     private val importAudioLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
@@ -211,7 +211,17 @@ class ExportsFragment : Fragment() {
             } else false
         }
 
-        // Export progress badge next to save button
+        // Loop button initial state
+        isLooping = false
+        updateLoopButtonUI()
+
+        binding.btnDetailLoop.setOnClickListener {
+            isLooping = !isLooping
+            mediaPlayer?.isLooping = isLooping
+            updateLoopButtonUI()
+        }
+
+        // Export progress badge & Loop button visibility
         val exportManager = VoiceNoteExportManager.getInstance(requireContext())
         detailExportListener?.let { exportManager.removeListener(it) }
 
@@ -220,6 +230,7 @@ class ExportsFragment : Fragment() {
         if (isThisNoteExporting) {
             binding.txtDetailExportProgress.visibility = View.VISIBLE
             binding.txtDetailExportProgress.text = "(${exportManager.currentProgressPercent}%)"
+            binding.btnDetailLoop.visibility = View.GONE
 
             val listener = object : ExportProgressListener {
                 override fun onProgress(done: Int, total: Int, percent: Int) {
@@ -227,6 +238,7 @@ class ExportsFragment : Fragment() {
                         if (currentOpenNote?.id == note.id) {
                             b.txtDetailExportProgress.visibility = View.VISIBLE
                             b.txtDetailExportProgress.text = "($percent%)"
+                            b.btnDetailLoop.visibility = View.GONE
                         }
                     }
                 }
@@ -235,6 +247,7 @@ class ExportsFragment : Fragment() {
                     _binding?.let { b ->
                         if (currentOpenNote?.id == note.id) {
                             b.txtDetailExportProgress.visibility = View.GONE
+                            b.btnDetailLoop.visibility = View.VISIBLE
                             currentOpenNote = note
                             initMediaPlayer(note)
                         }
@@ -242,17 +255,24 @@ class ExportsFragment : Fragment() {
                 }
 
                 override fun onError(error: String) {
-                    _binding?.txtDetailExportProgress?.visibility = View.GONE
+                    _binding?.let { b ->
+                        b.txtDetailExportProgress.visibility = View.GONE
+                        b.btnDetailLoop.visibility = View.VISIBLE
+                    }
                 }
 
                 override fun onCancelled() {
-                    _binding?.txtDetailExportProgress?.visibility = View.GONE
+                    _binding?.let { b ->
+                        b.txtDetailExportProgress.visibility = View.GONE
+                        b.btnDetailLoop.visibility = View.VISIBLE
+                    }
                 }
             }
             detailExportListener = listener
             exportManager.addListener(listener)
         } else {
             binding.txtDetailExportProgress.visibility = View.GONE
+            binding.btnDetailLoop.visibility = View.VISIBLE
         }
 
         // Save to Downloads button
@@ -265,7 +285,7 @@ class ExportsFragment : Fragment() {
             }
         }
 
-        // Delete button
+        // Delete button with confirmation dialog
         binding.btnDetailDelete.setOnClickListener {
             AlertDialog.Builder(requireContext())
                 .setTitle("Delete Voice Note")
@@ -330,32 +350,41 @@ class ExportsFragment : Fragment() {
             applyPlayerSpeed()
         }
 
-        // Initialize Audio Player
-        initMediaPlayer(note)
-
-        // Detail SeekBar listener
-        binding.detailSeekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                if (fromUser) {
-                    val player = mediaPlayer ?: return
-                    val targetMs = (progress.toDouble() / (seekBar?.max ?: 1000) * player.duration).toInt()
-                    binding.detailTimeText.text = "${formatMs(targetMs.toLong())} / ${formatMs(player.duration.toLong())}"
+        // Setup Android 15 Waveform SeekBar
+        binding.detailWaveformSeekBar.onProgressChanged = { progress, fromUser ->
+            if (fromUser) {
+                val player = mediaPlayer
+                if (player != null && player.duration > 0) {
+                    val targetMs = (progress.toDouble() / binding.detailWaveformSeekBar.max * player.duration).toInt()
+                    binding.detailCurrentTimeText.text = formatMs(targetMs.toLong())
                 }
             }
+        }
 
-            override fun onStartTrackingTouch(seekBar: SeekBar?) {
-                isDetailSeeking = true
-            }
+        binding.detailWaveformSeekBar.onStartTrackingTouch = {
+            isDetailSeeking = true
+        }
 
-            override fun onStopTrackingTouch(seekBar: SeekBar?) {
-                isDetailSeeking = false
-                val player = mediaPlayer ?: return
-                val targetMs = ((seekBar?.progress ?: 0).toDouble() / (seekBar?.max ?: 1000) * player.duration).toInt()
+        binding.detailWaveformSeekBar.onStopTrackingTouch = { progress ->
+            isDetailSeeking = false
+            val player = mediaPlayer
+            if (player != null && player.duration > 0) {
+                val targetMs = (progress.toDouble() / binding.detailWaveformSeekBar.max * player.duration).toInt()
                 player.seekTo(targetMs)
                 updateDetailProgressUI()
                 syncMediaSession()
             }
-        })
+        }
+
+        // Initialize Audio Player & Resume from last position (-5s)
+        initMediaPlayer(note)
+    }
+
+    private fun updateLoopButtonUI() {
+        binding.btnDetailLoop.iconTint = ContextCompat.getColorStateList(
+            requireContext(),
+            if (isLooping) R.color.on_surface else R.color.hint_text
+        )
     }
 
     private fun initMediaPlayer(note: ExportedVoiceNote) {
@@ -366,17 +395,34 @@ class ExportsFragment : Fragment() {
             return
         }
 
+        // Load waveform profile from WAV file
+        binding.detailWaveformSeekBar.loadWaveformFromFile(audioFile)
+
         try {
             mediaPlayer = MediaPlayer().apply {
                 setDataSource(audioFile.absolutePath)
                 prepare()
+                isLooping = this@ExportsFragment.isLooping
+
+                // Resume from last position with 5s lead-in
+                val resumePos = if (note.lastPositionMs > 0L) {
+                    maxOf(0L, note.lastPositionMs - 5000L)
+                } else {
+                    0L
+                }
+                if (resumePos > 0L && resumePos < duration) {
+                    seekTo(resumePos.toInt())
+                }
+
                 setOnCompletionListener {
-                    binding.btnDetailPlayPause.text = "Play"
-                    binding.btnDetailPlayPause.setIconResource(R.drawable.ic_play)
-                    binding.detailSeekBar.progress = 0
-                    clearDetailHighlight()
-                    updateDetailProgressUI()
-                    syncMediaSession(isPlaying = false)
+                    if (!isLooping) {
+                        binding.btnDetailPlayPause.setIconResource(R.drawable.ic_play)
+                        binding.detailWaveformSeekBar.progress = 0
+                        clearDetailHighlight()
+                        updateDetailProgressUI()
+                        syncMediaSession(isPlaying = false)
+                        savePlaybackPosition(0L)
+                    }
                 }
             }
             updateDetailProgressUI()
@@ -392,6 +438,7 @@ class ExportsFragment : Fragment() {
             player.pause()
             updateDetailPlayButtonUI()
             syncMediaSession(isPlaying = false)
+            savePlaybackPosition(player.currentPosition.toLong())
         } else {
             applyPlayerSpeed()
             player.start()
@@ -424,7 +471,7 @@ class ExportsFragment : Fragment() {
                         updateDetailProgressUI()
                         highlightDetailSpokenText(player.currentPosition.toLong())
                     }
-                    delay(50)
+                    delay(40)
                 } else {
                     break
                 }
@@ -438,12 +485,14 @@ class ExportsFragment : Fragment() {
         val current = player.currentPosition.toLong()
 
         if (duration > 0) {
-            val progress = ((current.toDouble() / duration) * binding.detailSeekBar.max).toInt()
-            binding.detailSeekBar.progress = progress
-            binding.detailTimeText.text = "${formatMs(current)} / ${formatMs(duration)}"
+            val progress = ((current.toDouble() / duration) * binding.detailWaveformSeekBar.max).toInt()
+            binding.detailWaveformSeekBar.progress = progress
+            binding.detailCurrentTimeText.text = formatMs(current)
+            binding.detailTotalTimeText.text = formatMs(duration)
         } else {
-            binding.detailSeekBar.progress = 0
-            binding.detailTimeText.text = "00:00 / 00:00"
+            binding.detailWaveformSeekBar.progress = 0
+            binding.detailCurrentTimeText.text = "00:00"
+            binding.detailTotalTimeText.text = "00:00"
         }
     }
 
@@ -495,10 +544,8 @@ class ExportsFragment : Fragment() {
     private fun updateDetailPlayButtonUI() {
         val isPlaying = mediaPlayer?.isPlaying == true
         if (isPlaying) {
-            binding.btnDetailPlayPause.text = "Pause"
             binding.btnDetailPlayPause.setIconResource(R.drawable.ic_pause)
         } else {
-            binding.btnDetailPlayPause.text = "Play"
             binding.btnDetailPlayPause.setIconResource(R.drawable.ic_play)
         }
     }
@@ -516,7 +563,15 @@ class ExportsFragment : Fragment() {
         }
     }
 
+    private fun savePlaybackPosition(posMs: Long? = null) {
+        val note = currentOpenNote ?: return
+        val pos = posMs ?: mediaPlayer?.currentPosition?.toLong() ?: return
+        note.lastPositionMs = pos
+        repository.updatePlaybackPosition(note.id, pos)
+    }
+
     private fun closeNoteDetail() {
+        savePlaybackPosition()
         detailExportListener?.let {
             VoiceNoteExportManager.getInstance(requireContext()).removeListener(it)
             detailExportListener = null
@@ -550,8 +605,14 @@ class ExportsFragment : Fragment() {
         mediaPlayer = null
     }
 
+    override fun onPause() {
+        super.onPause()
+        savePlaybackPosition()
+    }
+
     override fun onDestroyView() {
         super.onDestroyView()
+        savePlaybackPosition()
         detailExportListener?.let {
             context?.let { ctx -> VoiceNoteExportManager.getInstance(ctx).removeListener(it) }
             detailExportListener = null

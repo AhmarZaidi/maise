@@ -70,6 +70,16 @@ class VoiceNoteRepository(private val context: Context) {
     }
 
     @Synchronized
+    fun updatePlaybackPosition(id: String, positionMs: Long) {
+        val existing = getAllNotes().toMutableList()
+        val index = existing.indexOfFirst { it.id == id }
+        if (index != -1) {
+            existing[index].lastPositionMs = positionMs
+            persistNotes(existing)
+        }
+    }
+
+    @Synchronized
     fun deleteNote(id: String) {
         val existing = getAllNotes().toMutableList()
         val note = existing.find { it.id == id }
